@@ -85,7 +85,7 @@ def _reuse(src: Path, out_dir: Path) -> Path:
 
 
 def _safe(name: str, n: int = 60) -> str:
-    return re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_")[:n] or "video"
+    return re.sub(r'[\\/:*?"<>|#&\s]+', "_", name).strip("_")[:n] or "video"
 
 
 def _fail(v: dict, error: str) -> dict:
@@ -109,7 +109,7 @@ def download(videos: list[dict], out_dir: Path, max_height: int = 720,
             if on_progress:
                 on_progress(f"命中下载缓存，直接复用：{v.get('title','')[:40]}")
             continue
-        stem = f"{v.get('platform','')}_{v.get('id','')}_{_safe(v.get('title',''))}"
+        stem = f"{v.get('platform','')}_{_safe(str(v.get('id','') or ''), 40)}_{_safe(v.get('title',''))}"
         cmd = [
             sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist",
             "-f", f"bv*[height<={max_height}]+ba/b[height<={max_height}]/b",

@@ -739,9 +739,10 @@ def _bing_videos(host: str, query: str, limit: int, only: str | None = None) -> 
         seen.add(url)
         m = re.match(r"更多\s*(.+?)\s*视频$|More from\s*(.+)$", (i.get("capt") or {}).get("crtnamemore", ""))
         channel = (m.group(1) or m.group(2)) if m else ""
-        vid = canonical(url).rstrip("/").rsplit("/", 1)[-1]
+        c = canonical(url)
+        vid = _vid_of(c)
         out.append(_video(
-            _platform_of(url), vid, canonical(url), html.unescape(i.get("vt", "")), channel,
+            _platform_of(url), vid, c, html.unescape(i.get("vt", "")), channel,
             _dur(i.get("du")), None,
             f"https://tse1.mm.bing.net/th?id={i['thid']}&w=480&h=270&c=7" if i.get("thid") else "",
         ))
@@ -793,23 +794,319 @@ def search_web_intl(query: str, limit: int = 8) -> list[dict]:
     return _bing_videos("www.bing.com", query, limit)
 
 
+_TRACKING_PARAMS = {"fbclid", "gclid", "msclkid", "mc_cid", "mc_eid", "ref"}
+_AD_LIB_DOMAINS = ("ispot.tv", "adsoftheworld.com", "adweek.com", "culturepub.fr")
+_YT_EMBED_RESERVED = {"videoseries", "live_stream"}
+_BILI_HOSTS = {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}
+_YT_HOSTS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+    "youtube-nocookie.com", "www.youtube-nocookie.com",
+}
+_YT_V_PATHS = {
+    "", "/", "/watch", "/watch/", "/watch_popup", "/watch_popup/",
+    "/embed", "/embed/", "/watch.php", "/watch.php/",
+}
+_DOUYIN_HOSTS = {
+    "douyin.com", "www.douyin.com", "m.douyin.com", "jingxuan.douyin.com",
+    "iesdouyin.com", "www.iesdouyin.com",
+}
+_YOUKU_HOSTS = {"youku.com", "www.youku.com", "v.youku.com", "m.youku.com"}
+_ACFUN_HOSTS = {"acfun.cn", "www.acfun.cn", "m.acfun.cn"}
+_DM_HOSTS = {"dailymotion.com", "www.dailymotion.com"}
+_DIGITALING_HOSTS = {"digitaling.com", "www.digitaling.com", "m.digitaling.com"}
+_IQIYI_HOSTS = {"iqiyi.com", "www.iqiyi.com", "m.iqiyi.com"}
+_QQ_MOBILE_PLAY_PATHS = {"/play.html", "/x/m/play", "/x/m/play/", "/z/msite/play-short/index.html"}
+_XPC_HOSTS = {"xinpianchang.com", "www.xinpianchang.com", "m.xinpianchang.com"}
+_VIMEO_HOSTS = {"vimeo.com", "www.vimeo.com"}
+
+
+_DM_PLAYER_PATH_RE = re.compile(r"^/player(?:/[0-9A-Za-z_-]+)?\.html/?$", re.I)
+
+
+def _qs_int(qs: dict[str, list[str]], *names: str) -> int | None:
+    """大小写不敏感地读取首个纯数字查询参数值。"""
+    lower = {k.lower(): v for k, v in qs.items()}
+    for name in names:
+        raw = (lower.get(name.lower()) or [""])[0]
+        if re.fullmatch(r"\d+", raw):
+            return int(raw)
+    return None
+
+
+def _bili_params(qs: dict[str, list[str]], allow_page_alias: bool = False) -> list[tuple[str, int]]:
+    """提取 B 站分集标识参数：cid / episodeId（>0）与 p>=2（p=1 为默认第一集省去）。"""
+    cid = _qs_int(qs, "cid")
+    ep = _qs_int(qs, "episodeId")
+    p = _qs_int(qs, "p", "page") if allow_page_alias else _qs_int(qs, "p")
+    params: list[tuple[str, int]] = []
+    if cid and cid > 0:
+        params.append(("cid", cid))
+    if ep and ep > 0:
+        params.append(("episodeId", ep))
+    if p and p >= 2:
+        params.append(("p", p))
+    return params
+
+
 def canonical(url: str) -> str:
-    """统一地址，便于跨来源去重：B 站去掉参数和末尾斜杠，YouTube 只保留 v。"""
-    u = urllib.parse.urlparse(url)
-    host = u.netloc.lower()
-    if "bilibili.com" in host:
-        m = re.search(r"(BV[0-9A-Za-z]{10})", u.path)
+    """统一地址，便于跨来源去重与下载缓存复用。
+
+    只处理 http(s)（及协议相对 //）链接，按精确播放子域名与播放路径白名单规范化；
+    API 接口页、搜索页、未登记站点以及含签名/鉴权参数的直链一律原样返回。
+    """
+    raw = url.strip() if isinstance(url, str) else ""
+    if not raw:
+        return url
+    if raw.startswith("//") and not raw.startswith("///"):
+        raw = "https:" + raw
+    try:
+        u = urllib.parse.urlparse(raw)
+        host = (u.hostname or "").lower()
+    except ValueError:
+        return url
+    if u.scheme.lower() not in ("http", "https") or not host:
+        return url
+    # 合法 FQDN 域名末尾允许带一个 DNS 根点（如 www.youtube.com.）；双点等非法形式直接拒收
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or host.endswith("."):
+        return url
+    path = u.path
+    qs = urllib.parse.parse_qs(u.query)
+
+    # B 站：主站/移动站播放路径（/video/、/s/video/、/medialist/play/、/list/）与 player.bilibili.com 播放器页
+    # 保留 p>=2；若带 cid 或 episodeId，则在 player.bilibili.com（或主站）中保留这些分集参数，绝不把不同分集合成同一 BV
+    if host in _BILI_HOSTS:
+        m = (re.fullmatch(r"/(?:s/)?video/[Bb][Vv]([0-9A-Za-z]{10})(?:\.html|/index\.html)?/?", path)
+             or re.fullmatch(r"/(?:medialist/play|list)/(?:watchlater|ml\d+)/[Bb][Vv]([0-9A-Za-z]{10})/?", path, re.I))
         if m:
-            return f"https://www.bilibili.com/video/{m.group(1)}"
-    if "youtube.com" in host:
-        v = urllib.parse.parse_qs(u.query).get("v")
-        if v:
-            return f"https://www.youtube.com/watch?v={v[0]}"
-    if "douyin.com" in host:
-        m = re.search(r"/video/(\d+)", u.path)
+            params = _bili_params(qs)
+            suffix = f"?{urllib.parse.urlencode(params)}" if params else ""
+            return f"https://www.bilibili.com/video/BV{m.group(1)}{suffix}"
+        if re.fullmatch(r"/list/(?:watchlater|ml\d+|\d+)/?", path, re.I):
+            bvid = (qs.get("bvid") or [""])[0]
+            m = re.fullmatch(r"[Bb][Vv]([0-9A-Za-z]{10})", bvid)
+            if m:
+                params = _bili_params(qs)
+                suffix = f"?{urllib.parse.urlencode(params)}" if params else ""
+                return f"https://www.bilibili.com/video/BV{m.group(1)}{suffix}"
+        return url
+    if host == "player.bilibili.com":
+        if path.lower() in ("/player.html", "/blackboard/html5mobileplayer.html"):
+            bvid = (qs.get("bvid") or [""])[0]
+            m = re.fullmatch(r"[Bb][Vv]([0-9A-Za-z]{10})", bvid)
+            if m:
+                bv = f"BV{m.group(1)}"
+                params = _bili_params(qs, allow_page_alias=True)
+                if any(k in ("cid", "episodeId") for k, _ in params):
+                    q = urllib.parse.urlencode([("bvid", bv), *params])
+                    return f"https://player.bilibili.com/player.html?{q}"
+                suffix = f"?{urllib.parse.urlencode(params)}" if params else ""
+                return f"https://www.bilibili.com/video/{bv}{suffix}"
+        return url
+
+    # YouTube：仅播放域名的白名单播放路径读 ?v=，外加 shorts/embed/live/v/youtu.be 与站内 attribution_link
+    # 明确排除 /embed/videoseries（播放列表）与 /embed/live_stream（频道直播）两个 11 位保留路径
+    if host in ("youtu.be", "www.youtu.be"):
+        m = re.fullmatch(r"/([\w-]{11})/?", path)
+        if m:
+            return f"https://www.youtube.com/watch?v={m.group(1)}"
+        return url
+    if host in _YT_HOSTS:
+        pl = path.lower()
+        if pl in _YT_V_PATHS:
+            v = (qs.get("v") or [""])[0]
+            if re.fullmatch(r"[\w-]{11}", v):
+                return f"https://www.youtube.com/watch?v={v}"
+        if pl in ("/attribution_link", "/attribution_link/"):
+            inner = (qs.get("u") or [""])[0].strip()
+            if inner.startswith("/") and not inner.startswith("//"):
+                inner_path = urllib.parse.urlparse(inner).path.lower()
+                if inner_path not in ("/attribution_link", "/attribution_link/"):
+                    resolved = canonical("https://www.youtube.com" + inner)
+                    if resolved.startswith("https://www.youtube.com/watch?v="):
+                        return resolved
+            return url
+        m = re.fullmatch(r"/(shorts|embed|live|v)/([\w-]{11})/?", path, re.I)
+        if m and not (m.group(1).lower() == "embed" and m.group(2).lower() in _YT_EMBED_RESERVED):
+            return f"https://www.youtube.com/watch?v={m.group(2)}"
+        return url
+
+    # 抖音：仅播放域名（不含 api./creator.）与 open.douyin.com/player/video，真实 ID ≥ 15 位
+    if host in _DOUYIN_HOSTS:
+        m = re.search(r"/(?:video|shipin)/(\d{15,})(?:\.html)?(?:/|$)", path)
         if m:
             return f"https://www.douyin.com/video/{m.group(1)}"
+        mid = (qs.get("modal_id") or [""])[0]
+        if re.fullmatch(r"\d{15,}", mid):
+            return f"https://www.douyin.com/video/{mid}"
+        return url
+    if host == "open.douyin.com":
+        if path.lower() in ("/player/video", "/player/video/"):
+            vid = (qs.get("vid") or [""])[0]
+            if re.fullmatch(r"\d{15,}", vid):
+                return f"https://www.douyin.com/video/{vid}"
+        return url
+
+    # 优酷：覆盖 PC(/v_show/)、移动(/video/、/alipay_video/)与 player，保留 Base64 末尾 ==（兼容 %3D）
+    if host in _YOUKU_HOSTS:
+        unquoted = urllib.parse.unquote(path)
+        m = re.search(r"/(?:v_show|video|alipay_video)/id_([A-Za-z0-9_=]+)(?:\.html)?(?:/|$)", unquoted)
+        if m:
+            return f"https://v.youku.com/v_show/id_{m.group(1)}.html"
+        return url
+    if host == "player.youku.com":
+        unquoted = urllib.parse.unquote(path)
+        m = re.fullmatch(r"/embed/([A-Za-z0-9_=]+)/?", unquoted)
+        if m:
+            return f"https://v.youku.com/v_show/id_{m.group(1)}.html"
+        return url
+
+    # AcFun：仅视频页 /v/ac<id>、/player/ac<id>、/v/?ac=<id>（不动文章 /a/ 与分 P _2）
+    if host in _ACFUN_HOSTS:
+        m = re.fullmatch(r"/(?:v|player)/ac(\d+)/?", path)
+        if m:
+            return f"https://www.acfun.cn/v/ac{m.group(1)}"
+        if path in ("/v", "/v/"):
+            ac = (qs.get("ac") or [""])[0]
+            if re.fullmatch(r"\d+", ac):
+                return f"https://www.acfun.cn/v/ac{ac}"
+        return url
+
+    # Dailymotion / dai.ly（排除 api.dailymotion.com；播放器支持 /player.html 与 /player/<player_id>.html）
+    if host in ("dai.ly", "www.dai.ly"):
+        m = re.fullmatch(r"/([0-9A-Za-z]+)/?", path)
+        if m:
+            return f"https://www.dailymotion.com/video/{m.group(1)}"
+        return url
+    if host in _DM_HOSTS:
+        m = re.match(r"^/(?:embed/|[a-z]{2}(?:-[a-z]{2})?/)?video/([0-9A-Za-z]+)(?:[_/]|$)", path, re.I)
+        if m:
+            return f"https://www.dailymotion.com/video/{m.group(1)}"
+        if _DM_PLAYER_PATH_RE.fullmatch(path):
+            vid = (qs.get("video") or [""])[0]
+            if re.fullmatch(r"[0-9A-Za-z]+", vid):
+                return f"https://www.dailymotion.com/video/{vid}"
+        return url
+    if host == "geo.dailymotion.com":
+        if _DM_PLAYER_PATH_RE.fullmatch(path):
+            vid = (qs.get("video") or [""])[0]
+            if re.fullmatch(r"[0-9A-Za-z]+", vid):
+                return f"https://www.dailymotion.com/video/{vid}"
+        return url
+
+    # 数英：项目案例页（兼容无 .html 写法）
+    if host in _DIGITALING_HOSTS:
+        m = re.fullmatch(r"/projects/(\d+)(?:\.html)?/?", path)
+        if m:
+            return f"https://www.digitaling.com/projects/{m.group(1)}.html"
+        return url
+
+    # 爱奇艺：单条视频页 v_ / w_（不动专辑 a_）
+    if host in _IQIYI_HOSTS:
+        m = re.fullmatch(r"/([vw]_[0-9A-Za-z]+)\.html/?", path)
+        if m:
+            return f"https://www.iqiyi.com/{m.group(1)}.html"
+        return url
+
+    # 腾讯视频：PC page/cover/iframe + 移动端严格限白名单播放路径（绝不吃 search.html 等非播放页）
+    if host in ("v.qq.com", "m.v.qq.com"):
+        m = re.fullmatch(r"/x/page/([0-9A-Za-z]{11})\.html/?", path)
+        if m:
+            return f"https://v.qq.com/x/page/{m.group(1)}.html"
+        m = re.fullmatch(r"/x/cover/([0-9A-Za-z]+)/([0-9A-Za-z]{11})\.html/?", path)
+        if m:
+            return f"https://v.qq.com/x/cover/{m.group(1)}/{m.group(2)}.html"
+        if path.startswith("/txp/iframe/player.html"):
+            vid = (qs.get("vid") or [""])[0]
+            if re.fullmatch(r"[0-9A-Za-z]{11}", vid):
+                return f"https://v.qq.com/x/page/{vid}.html"
+        if host == "m.v.qq.com" and path.lower() in _QQ_MOBILE_PLAY_PATHS:
+            vid = (qs.get("vid") or [""])[0]
+            if re.fullmatch(r"[0-9A-Za-z]{11}", vid):
+                cid = (qs.get("cid") or [""])[0]
+                if re.fullmatch(r"[0-9A-Za-z]+", cid):
+                    return f"https://v.qq.com/x/cover/{cid}/{vid}.html"
+                return f"https://v.qq.com/x/page/{vid}.html"
+        return url
+
+    # 新片场：作品页 /a<id>
+    if host in _XPC_HOSTS:
+        m = re.fullmatch(r"/a(\d+)/?", path)
+        if m:
+            return f"https://www.xinpianchang.com/a{m.group(1)}"
+        return url
+
+    # Vimeo：仅公开单视频页（不含 api.vimeo.com），严禁丢弃未公开视频的 hash 令牌（/id/hash 或 ?h= / ?H=）
+    if host in _VIMEO_HOSTS or host == "player.vimeo.com":
+        if any(k.lower() == "h" for k in qs):
+            return url
+        if host == "player.vimeo.com":
+            m = re.fullmatch(r"/video/(\d+)/?", path)
+        else:
+            m = re.fullmatch(
+                r"/(?:channels/[^/]+/|groups/[^/]+/videos/|(?:album|showcase)/\d+/video/|ondemand/[^/]+/)?(\d+)/?",
+                path,
+            )
+        if m:
+            return f"https://vimeo.com/{m.group(1)}"
+        return url
+
+    # 海外广告库：仅裸域与 www.，统一裸域到 www.，仅清已知追踪参数（含必应 msclkid）、锚点与末尾斜杠
+    if host in _AD_LIB_DOMAINS or host.removeprefix("www.") in _AD_LIB_DOMAINS:
+        canon_host = f"www.{host}" if host in _AD_LIB_DOMAINS else host
+        kept = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+                if k.lower() not in _TRACKING_PARAMS and not k.lower().startswith("utm_")]
+        clean_path = path.rstrip("/") or "/"
+        query = urllib.parse.urlencode(kept)
+        return urllib.parse.urlunparse(("https", canon_host, clean_path, "", query, ""))
+
     return url
+
+
+def _vid_of(url: str) -> str:
+    """从规范化后的视频 URL 提取干净的视频 ID（不含查询串/锚点/.html，可用于下载文件名）。
+
+    B 站分集（p>=2 / cid / episodeId）会附加 _p2 / _c<cid> / _ep<id> 后缀，防止同 BV 不同分集下载撞名；
+    Vimeo 未公开视频取数字视频 ID，不把私密 hash 写进文件名。
+    """
+    try:
+        u = urllib.parse.urlparse(url)
+        host = (u.hostname or "").lower().removesuffix(".")
+    except ValueError:
+        return hashlib.sha1(str(url).encode()).hexdigest()[:12]
+    path = u.path
+    qs = urllib.parse.parse_qs(u.query)
+    if host in _BILI_HOSTS or host == "player.bilibili.com":
+        bv = None
+        m = re.search(r"(?<![0-9A-Za-z])[Bb][Vv]([0-9A-Za-z]{10})(?![0-9A-Za-z])", path)
+        if m:
+            bv = f"BV{m.group(1)}"
+        else:
+            bvid = (qs.get("bvid") or [""])[0]
+            m = re.fullmatch(r"[Bb][Vv]([0-9A-Za-z]{10})", bvid)
+            if m:
+                bv = f"BV{m.group(1)}"
+        if bv:
+            tags = {"cid": "c", "episodeId": "ep", "p": "p"}
+            params = _bili_params(qs, allow_page_alias=host == "player.bilibili.com")
+            suffix = "".join(f"_{tags[k]}{val}" for k, val in params)
+            return bv + suffix
+    if host in _YT_HOSTS:
+        v = (qs.get("v") or [""])[0]
+        if re.fullmatch(r"[\w-]{11}", v):
+            return v
+    if host in _YOUKU_HOSTS:
+        m = re.search(r"/id_([A-Za-z0-9_=]+)(?:\.html)?(?:/|$)", urllib.parse.unquote(path))
+        if m:
+            return m.group(1)
+    if host in _VIMEO_HOSTS or host == "player.vimeo.com":
+        m = re.search(r"/(?:video/|videos/)?(\d+)(?:/|$)", path)
+        if m:
+            return m.group(1)
+    seg = path.rstrip("/").rsplit("/", 1)[-1]
+    seg = re.sub(r"\.html?$", "", seg, flags=re.I)
+    return seg or hashlib.sha1(url.encode()).hexdigest()[:12]
 
 
 # ---------------- 各站自有搜索接口 ----------------

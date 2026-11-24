@@ -22,7 +22,7 @@ RELAY_HEIGHT = 480
 _RULES = [
     (r"youtube\.com/watch\?.*?v=([\w-]{11})|youtu\.be/([\w-]{11})|youtube\.com/(?:shorts|embed)/([\w-]{11})",
      "https://www.youtube.com/embed/{}?autoplay=1&rel=0"),
-    (r"bilibili\.com/video/(BV\w{10})",
+    (r"bilibili\.com/video/(BV\w{10})|player\.bilibili\.com/(?:player|blackboard/html5mobileplayer)\.html\?[^#]*?\bbvid=(BV\w{10})",
      "https://player.bilibili.com/player.html?bvid={}&autoplay=1&high_quality=1&danmaku=0"),
     (r"youku\.com/v_show/id_(\w+)|player\.youku\.com/embed/(\w+)",
      "https://player.youku.com/embed/{}"),
@@ -43,7 +43,19 @@ def embed_url(url: str) -> str | None:
     for pat, tpl in _RULES:
         m = re.search(pat, url or "")
         if m:
-            return tpl.format(next(g for g in m.groups() if g))
+            out = tpl.format(next(g for g in m.groups() if g))
+            if "player.bilibili.com/" in out:
+                u = url or ""
+                cm = re.search(r"[?&]cid=(\d+)(?:&|$)", u, re.I)
+                if cm and int(cm.group(1)) > 0:
+                    out += f"&cid={int(cm.group(1))}"
+                em = re.search(r"[?&]episodeId=(\d+)(?:&|$)", u, re.I)
+                if em and int(em.group(1)) > 0:
+                    out += f"&episodeId={int(em.group(1))}"
+                pm = re.search(r"[?&](?:p|page)=(\d+)(?:&|$)", u, re.I)
+                if pm and int(pm.group(1)) >= 2:
+                    out += f"&p={int(pm.group(1))}"
+            return out
     return None
 
 
