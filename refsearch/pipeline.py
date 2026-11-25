@@ -6,11 +6,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import config, filters as flt
+from . import config, filters as flt, searchers, stats
 from .analyze import analyze_product, analyze_text
 from .downloader import download
 from .platforms import platform_links
-from .rank import rank_dimension
+from .rank import mark_fallback, rank_dimension, score_of
 from .report import write_markdown
 from .searchers import SEARCHERS, SOURCE_NAMES, SOURCES, canonical
 
@@ -63,6 +63,17 @@ def load_partial(run_id: str) -> dict | None:
 DEFAULT_SOURCES = tuple(
     k for k in SOURCES if k != "gads" and (k != "meta_ads" or config.META_AD_LIBRARY_TOKEN)
 )
+# 慢速/强限流渠道：gads 始终慢速限流；meta_ads 仅在未配 Token 走无头浏览器抓取时才属于慢渠道。
+SLOW_SOURCES = frozenset({"meta_ads", "gads"})
+META_SCRAPE_MAX_QUERIES = 2
+
+
+def is_slow_source(pf: str) -> bool:
+    """判断渠道当前是否处于慢速/强限流模式（配了 Token 的 meta_ads 走 Graph API，不进慢渠道单线程池）。"""
+    return pf == "gads" or (pf == "meta_ads" and not config.META_AD_LIBRARY_TOKEN)
+_META_DIM_PRIORITY = {k: i for i, k in enumerate(
+    ("brand", "product", "competitor", "category", "type", "emotion", "structure", "award")
+)}
 RANK_BATCH = 25
 # 检索深度：每个维度每种语言几个关键词、每个关键词每个渠道取几条、每个维度最多送多少条给 AI 打分（控制成本）
 DEPTHS = {
@@ -89,16 +100,47 @@ def allocate(eligible: dict[str, list], total: int) -> dict[str, int]:
     return alloc
 
 
+def _plan_tasks(dimensions: list[dict], platforms: list[str]) -> list[tuple[str, str, str]]:
+    """生成 (dim_key, source_key, query) 检索任务；无 Token 的 meta_ads 抓取模式限词并按维度优先级去重。"""
+    raw_tasks = [
+        (d["key"], pf, q)
+        for d in dimensions
+        for pf in platforms
+        for lang in SEARCHERS[pf][1]
+        for q in d.get(f"queries_{lang}", [])
+        if q
+    ]
+    if "meta_ads" not in platforms or config.META_AD_LIBRARY_TOKEN:
+        return raw_tasks
+    other = [t for t in raw_tasks if t[1] != "meta_ads"]
+    meta_all = sorted(
+        (t for t in raw_tasks if t[1] == "meta_ads"),
+        key=lambda t: _META_DIM_PRIORITY.get(t[0], 99),
+    )
+    meta_picked, seen_q = [], set()
+    for t in meta_all:
+        qk = t[2].strip().lower()
+        if qk in seen_q:
+            continue
+        seen_q.add(qk)
+        meta_picked.append(t)
+        if len(meta_picked) >= META_SCRAPE_MAX_QUERIES:
+            break
+    return other + meta_picked
+
+
 def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCES,
                per_query: int | None = None, max_duration: int = 300, top_per_dim: int = 10,
                min_score: int = 5, download_mode: str = "none", download_top: int = 5,
                max_height: int = 720, filters: dict | None = None, extra: dict | None = None,
                depth: str = "standard", target_count: int | None = None, progress=_noop,
-               query: str | None = None, query_type: str | None = None) -> dict:
+               query: str | None = None, query_type: str | None = None,
+               fresh: bool = False) -> dict:
     """image_path 与 query 二选一：传产品图按图识别；不传图时按 query（品牌名 / 产品名，query_type=brand/product）文字检索。
     extra：要并入结果的调用方信息（如 client、external_id），中间态里也会带上。
     depth：检索深度 quick/standard/deep；per_query 不传时取深度的默认值。
-    target_count：目标结果总数，给了就按它在各维度间分配（覆盖 top_per_dim），达标视频不够时会少于目标。"""
+    target_count：目标结果总数，给了就按它在各维度间分配（覆盖 top_per_dim），达标视频不够时会少于目标。
+    fresh：true 时在每个检索工作线程内绕过结果磁盘缓存（供基线评测使用，不影响其他并发请求）。"""
     dp = DEPTHS.get(depth) or DEPTHS["standard"]
     depth = depth if depth in DEPTHS else "standard"
     per_query = per_query or dp["per_query"]
@@ -135,6 +177,7 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
     getattr(progress, "update", lambda **kw: None)(run_id=run_id)
 
     # 1. 识图拆词
+    t_analyze = time.time()
     progress("① 识别产品并拆解关键词…" if img_copy else f"① 分析{'品牌' if query_type == 'brand' else '产品'}「{query.strip()}」并拆解关键词…")
     part.set(3, "识别产品" if img_copy else "分析检索词", force=True)
     if flt.describe(f):
@@ -145,16 +188,14 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
         analysis = analyze_text(query, query_type, brief, flt.prompt_hint(f), n_queries=dp["queries"])
     if (td := flt.type_dimension(analysis, f, dp["type_queries"])):
         analysis["dimensions"].insert(0, td)
+    analyze_sec = round(time.time() - t_analyze, 2)
     p = analysis["product"]
     progress(f"识别为：{p.get('brand','')} {p.get('name','')}（{p.get('category','')}），"
              f"{len(analysis['dimensions'])} 个参考维度")
 
-    # 2. 检索：每个来源只搜它擅长的语言（见 SEARCHERS 定义）
-    tasks = [(d["key"], pf, q)
-             for d in analysis["dimensions"]
-             for pf in platforms
-             for lang in SEARCHERS[pf][1]
-             for q in d[f"queries_{lang}"]]
+    # 2. 检索：每个来源只搜它擅长的语言；快渠道 12 线程并发，慢渠道按来源各 1 线程顺序执行防自抢与阻塞主池
+    t_search = time.time()
+    tasks = _plan_tasks(analysis["dimensions"], platforms)
     progress(f"② 在 {'、'.join(SOURCE_NAMES[p] for p in platforms)} 上并发执行 {len(tasks)} 次检索…")
 
     errors = part.errors
@@ -164,17 +205,91 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
              stats={"queries": len(tasks), "raw": 0, "kept": 0, "seconds": 0})
     searched: dict[str, int] = {}
     n_done = [0]
+    src_stats: dict[str, dict] = {
+        pf: {
+            "source": pf, "name": SOURCE_NAMES[pf],
+            "tasks": sum(1 for t in tasks if t[1] == pf),
+            "ok_tasks": 0, "error_tasks": 0, "zero_tasks": 0,
+            "skipped_tasks": 0, "cache_hits": 0,
+            "raw": 0, "kept": 0, "unique_kept": 0,
+            "_total_ms": 0, "_exec_tasks": 0, "max_ms": 0, "avg_ms": 0, "avg_score": None,
+        }
+        for pf in platforms
+    }
+    tripped: dict[str, str] = {}
+    busy_noted: set[str] = set()
 
-    def do(task):
+    def do(task, is_slow: bool = False):
         key, pf, q = task
         vids = []
-        try:
-            vids = SEARCHERS[pf][0](q, per_query)
-            for v in vids:
-                v["query"], v["dim"] = q, key
-        except Exception as e:
-            errors.append(f"{SOURCE_NAMES[pf]} 「{q}」：{str(e)[:150]}")
         with part.lock:
+            already_tripped = tripped.get(pf)
+        if already_tripped is not None:
+            with part.lock:
+                src_stats[pf]["skipped_tasks"] += 1
+                n_done[0] += 1
+                raw_n = sum(searched.values())
+            part.set(15 + 40 * n_done[0] / max(1, len(tasks)), f"多平台检索 {n_done[0]}/{len(tasks)}",
+                     searched=dict(searched), stats={**part.data["stats"], "raw": raw_n})
+            return []
+
+        searchers.reset_call_meta()
+        ts0 = time.perf_counter()
+        skipped_busy = False
+        err_msg = None
+        cache_hit = False
+        backend = None
+        fallback_from_api = False
+        try:
+            with searchers.bypass_cache(fresh):
+                vids = SEARCHERS[pf][0](q, per_query)
+            meta = searchers.last_call_meta()
+            cache_hit = meta["cache_hit"]
+            backend = meta.get("backend")
+            fallback_from_api = bool(meta.get("fallback_from_api"))
+            for v in vids:
+                v["query"], v["dim"], v["source"] = q, key, pf
+        except config.BrowserBusyError:
+            skipped_busy = True
+        except Exception as e:
+            err_msg = str(e)[:150]
+        ms = int((time.perf_counter() - ts0) * 1000)
+
+        with part.lock:
+            st = src_stats[pf]
+            if skipped_busy:
+                st["skipped_tasks"] += 1
+                if pf not in busy_noted:
+                    busy_noted.add(pf)
+                    errors.append(f"{SOURCE_NAMES[pf]}：无头浏览器槽位繁忙，已跳过部分检索")
+            elif err_msg is not None:
+                st["error_tasks"] += 1
+                st["_total_ms"] += ms
+                st["_exec_tasks"] += 1
+                if ms > st["max_ms"]:
+                    st["max_ms"] = ms
+                if is_slow:
+                    if pf not in tripped:
+                        tripped[pf] = err_msg
+                        errors.append(f"{SOURCE_NAMES[pf]} 「{q}」：{err_msg}（本次剩余关键词已跳过）")
+                else:
+                    errors.append(f"{SOURCE_NAMES[pf]} 「{q}」：{err_msg}")
+            else:
+                st["ok_tasks"] += 1
+                st["_total_ms"] += ms
+                st["_exec_tasks"] += 1
+                if ms > st["max_ms"]:
+                    st["max_ms"] = ms
+                if cache_hit:
+                    st["cache_hits"] += 1
+                if backend:
+                    bks = st.setdefault("backends", {})
+                    bks[backend] = bks.get(backend, 0) + 1
+                if fallback_from_api:
+                    st["api_fallbacks"] = st.get("api_fallbacks", 0) + 1
+                if not vids:
+                    st["zero_tasks"] += 1
+                st["raw"] += len(vids)
             n_done[0] += 1
             searched[SOURCE_NAMES[pf]] = searched.get(SOURCE_NAMES[pf], 0) + len(vids)
             raw_n = sum(searched.values())
@@ -182,34 +297,71 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
                  searched=dict(searched), stats={**part.data["stats"], "raw": raw_n})
         return vids
 
-    with ThreadPoolExecutor(max_workers=12) as ex:
-        raw = [v for vids in ex.map(do, tasks) for v in vids]
+    fast_tasks = [t for t in tasks if not is_slow_source(t[1])]
+    slow_by_source: dict[str, list[tuple[str, str, str]]] = {}
+    for t in tasks:
+        if is_slow_source(t[1]):
+            slow_by_source.setdefault(t[1], []).append(t)
+
+    def run_slow_source(pf: str, pf_tasks: list[tuple[str, str, str]]) -> list[dict]:
+        collected = []
+        for idx, t in enumerate(pf_tasks):
+            collected.extend(do(t, is_slow=True))
+            # Meta 抓取两词之间短暂让出槽位，避免连续抢占导致等待中的在线抖音解析饿死
+            if (pf == "meta_ads" and not config.META_AD_LIBRARY_TOKEN
+                    and idx + 1 < len(pf_tasks) and pf not in tripped):
+                time.sleep(0.5)
+        return collected
+
+    raw: list[dict] = []
+    if slow_by_source:
+        with ThreadPoolExecutor(max_workers=12) as fast_ex, \
+             ThreadPoolExecutor(max_workers=len(slow_by_source)) as slow_ex:
+            slow_futs = [slow_ex.submit(run_slow_source, pf, pts) for pf, pts in slow_by_source.items()]
+            fast_res = list(fast_ex.map(do, fast_tasks)) if fast_tasks else []
+            for vids in fast_res:
+                raw.extend(vids)
+            for fut in slow_futs:
+                raw.extend(fut.result())
+    elif fast_tasks:
+        with ThreadPoolExecutor(max_workers=12) as fast_ex:
+            for vids in fast_ex.map(do, fast_tasks):
+                raw.extend(vids)
+
+    search_sec = round(time.time() - t_search, 2)
     # 渠道“成功但一条没有”往往是接口失效或被限流，不能当作正常结果静默吞掉
     for pf in platforms:
         name = SOURCE_NAMES[pf]
-        n_tasks = sum(1 for t in tasks if t[1] == pf)
-        if n_tasks and searched.get(name, 0) == 0 and not any(e.startswith(name + " ") for e in errors):
-            errors.append(f"{name}：{n_tasks} 次检索全部返回 0 条，该渠道可能失效或被限流")
-    progress(f"共获得 {len(raw)} 条原始结果" + (f"，{len(errors)} 次检索失败" if errors else ""))
+        st = src_stats[pf]
+        if (st["tasks"] and st["ok_tasks"] > 0 and st["raw"] == 0
+                and st["error_tasks"] == 0 and not any(e.startswith(name + " ") or e.startswith(name + "：") for e in errors)):
+            errors.append(f"{name}：{st['ok_tasks']} 次检索全部返回 0 条，该渠道可能失效或被限流")
+    progress(f"共获得 {len(raw)} 条原始结果" + (f"，{len(errors)} 次检索异常" if errors else ""))
 
     # 去重 + 硬筛选：时长（太长的多为合集/长视频，太短的多为片段）、排除词、必含词
+    # 同步记录每个规范化 URL 命中了哪些渠道，保证入选归因与线程先后无关
     by_dim: dict[str, dict[str, dict]] = {}
+    url_sources: dict[str, set[str]] = {}
     dropped: dict[str, set] = {}
     for v in raw:
         v["url"] = canonical(v["url"])
         if (why := flt.pre_filter(v, f, max_duration)):
             dropped.setdefault(why, set()).add(v["url"])
             continue
+        if v.get("source"):
+            url_sources.setdefault(v["url"], set()).add(v["source"])
         by_dim.setdefault(v["dim"], {}).setdefault(v["url"], v)
 
     # 没有候选的维度直接标记完成，不再显示“检索中”
     part.set(55, "去重筛选", force=True, groups=[{**g, "pending": g["key"] in by_dim} for g in part.data["groups"]])
 
     # 3. 重排（各维度并行）
+    t_rank = time.time()
     progress("③ AI 评估相关性并标注参考点…")
     dims = [d for d in analysis["dimensions"] if by_dim.get(d["key"])]
     n_dims = max(1, len(analysis["dimensions"]))
-    per_dim = -(-target_count // n_dims) if target_count else top_per_dim  # 每个维度大致的名额
+    per_dim = -(-target_count // n_dims) if target_count else top_per_dim  # 每个维度名义名额（show 与最终补缺共用口径）
+    fb_cap = per_dim // 2  # 单维度降级补缺上限（名额为 1 时为 0，绝不让单条维度全变成降级条目）
     # 候选至少是名额的 3 倍，才挑得出够数的达标视频
     max_cands = min(MAX_CANDIDATES_CAP, max(dp["candidates"], per_dim * 3))
     cands = {d["key"]: _balanced(list(by_dim[d["key"]].values()), max_cands, keep_order=True) for d in dims}
@@ -225,9 +377,20 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
     def show(key, vids):
         """某个维度打完分就先放进中间态（最终结果还会做跨维度去重，条目可能略有变化）。"""
         with part.lock:
-            keep = [v for v in vids if v["url"] not in shown and not flt.post_filter(v, f)
-                    and v.get("score", 0) >= min_score]
-            keep = _balanced(keep, per_dim)
+            real_keep = [
+                v for v in vids
+                if v["url"] not in shown and not v.get("rank_fallback")
+                and not flt.post_filter(v, f) and score_of(v) >= min_score
+            ]
+            keep = _balanced(real_keep, per_dim)
+            if len(keep) < per_dim and fb_cap > 0:
+                fb_need = min(per_dim - len(keep), fb_cap)
+                fb_keep = [
+                    v for v in vids
+                    if v["url"] not in shown and v.get("rank_fallback")
+                    and not flt.post_filter(v, f)
+                ]
+                keep = keep + _balanced(fb_keep, fb_need, keep_order=True)
             shown.update(v["url"] for v in keep)
             for v in keep:
                 v["vtype_name"] = flt.TYPE_NAMES.get(v.get("vtype"), "其他")
@@ -238,72 +401,139 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
                  groups=groups, stats={**part.data["stats"], "kept": kept})
 
     def rank(d):
+        dim_errs: list[str] = []
         try:
             vids = rank_dimension(analysis, d, cands[d["key"]], batch_size=RANK_BATCH,
-                                  hint=flt.rank_hint(f), on_batch=batch_done)
+                                  hint=flt.rank_hint(f), on_batch=batch_done, errors=dim_errs)
         except Exception as e:
-            errors.append(f"重排「{d.get('name')}」：{str(e)[:150]}")
-            vids = list(by_dim[d["key"]].values())
-            for v in vids:
-                v.setdefault("vtype", flt.guess_type(v))
+            dim_errs.append(f"重排「{d.get('name')}」：{str(e)[:150]}")
+            vids = [mark_fallback(v) for v in cands[d["key"]]]
+        if dim_errs:
+            with part.lock:
+                errors.extend(dim_errs)
         show(d["key"], vids)
         return d["key"], vids
 
     with ThreadPoolExecutor(max_workers=5) as ex:
         ranked = dict(ex.map(rank, dims))
+    rank_sec = round(time.time() - t_rank, 2)
 
-    # 跨维度去重：同一条视频只保留在得分最高的维度
-    best: dict[str, tuple[int, str]] = {}
+    # 跨维度去重：同一条视频只保留在得分最高的维度；任何真实打分永远优于降级拷贝
+    best: dict[str, tuple[tuple[int, float], str]] = {}
     for key, vids in ranked.items():
         for v in vids:
-            if v["url"] not in best or v.get("score", 0) > best[v["url"]][0]:
-                best[v["url"]] = (v.get("score", 0), key)
+            rank_key = (0 if v.get("rank_fallback") else 1, score_of(v))
+            if v["url"] not in best or rank_key > best[v["url"]][0]:
+                best[v["url"]] = (rank_key, key)
 
-    # 重排后筛选：类型、广告正片、最低分
-    eligible = {}
+    # 重排后筛选：类型、广告正片、最低分（降级条目单独进 fallback_pool，不伪造分数）
+    scored_eligible: dict[str, list[dict]] = {}
+    fallback_pool: dict[str, list[dict]] = {}
     for d in analysis["dimensions"]:
-        vids = []
+        real_vids, fb_vids = [], []
         for v in ranked.get(d["key"], []):
-            if best.get(v["url"], (0, None))[1] != d["key"]:
+            if best.get(v["url"], ((0, -1.0), None))[1] != d["key"]:
                 continue
-            why = flt.post_filter(v, f) or ("score" if v.get("score", 0) < min_score else None)
-            if why:
-                dropped.setdefault(why, set()).add(v["url"])
+            if v.get("rank_fallback"):
+                why = flt.post_filter(v, f)
+                if why:
+                    dropped.setdefault(why, set()).add(v["url"])
+                else:
+                    v["vtype_name"] = flt.TYPE_NAMES.get(v.get("vtype"), "其他")
+                    fb_vids.append(v)
             else:
-                v["vtype_name"] = flt.TYPE_NAMES.get(v.get("vtype"), "其他")
-                vids.append(v)
-        eligible[d["key"]] = vids
-    quota = allocate(eligible, target_count) if target_count else {k: top_per_dim for k in eligible}
-    groups = [{**d, "videos": _balanced(eligible[d["key"]], quota[d["key"]])} for d in analysis["dimensions"]]
+                why = flt.post_filter(v, f) or ("score" if score_of(v) < min_score else None)
+                if why:
+                    dropped.setdefault(why, set()).add(v["url"])
+                else:
+                    v["vtype_name"] = flt.TYPE_NAMES.get(v.get("vtype"), "其他")
+                    real_vids.append(v)
+        scored_eligible[d["key"]] = real_vids
+        fallback_pool[d["key"]] = fb_vids
 
+    # 名额分配：按名义名额 per_dim 计算降级补缺上限 fb_cap = per_dim // 2（与 show() 一致），
+    # 仅在真实达标数不足 per_dim 时补缺；剩余名额全部用 allocate() 分给真实达标维度。
+    fb_need = {
+        k: min(len(fallback_pool[k]), max(0, per_dim - len(scored_eligible[k])), fb_cap)
+        for k in scored_eligible
+    }
+    if target_count:
+        fb_budget = min(sum(fb_need.values()), target_count // 2)
+        fb_quota = (allocate({k: fallback_pool[k][:fb_need[k]] for k in scored_eligible}, fb_budget)
+                    if fb_budget > 0 else {k: 0 for k in scored_eligible})
+        scored_quota = allocate(scored_eligible, max(0, target_count - sum(fb_quota.values())))
+    else:
+        scored_quota = {k: top_per_dim for k in scored_eligible}
+        fb_quota = fb_need
+
+    groups = []
+    for d in analysis["dimensions"]:
+        k = d["key"]
+        picked_real = _balanced(scored_eligible[k], scored_quota[k])
+        picked_fb = _balanced(fallback_pool[k], fb_quota[k], keep_order=True) if fb_quota[k] > 0 else []
+        vids_out = picked_real + picked_fb
+        for v in vids_out:
+            srcs = sorted(url_sources.get(v["url"], set()) or ({v["source"]} if v.get("source") else set()))
+            if srcs:
+                v["sources"] = srcs
+        groups.append({**d, "videos": vids_out})
+
+    # 回填逐渠道入选统计（确定性多渠道归因）与平均耗时（排除 skipped_tasks）
+    src_scores: dict[str, list[float]] = {pf: [] for pf in platforms}
+    kept_vids = [v for g in groups for v in g["videos"]]
+    for v in kept_vids:
+        hit_srcs = [s for s in (v.get("sources") or ([v["source"]] if v.get("source") else [])) if s in src_stats]
+        for s in hit_srcs:
+            src_stats[s]["kept"] += 1
+            if len(hit_srcs) == 1:
+                src_stats[s]["unique_kept"] += 1
+            if not v.get("rank_fallback") and v.get("score") is not None:
+                src_scores[s].append(float(v["score"]))
+
+    by_source_out = {}
+    for pf, st in src_stats.items():
+        exec_n = st.pop("_exec_tasks")
+        total_ms = st.pop("_total_ms")
+        st["avg_ms"] = int(round(total_ms / exec_n)) if exec_n else 0
+        sc_list = src_scores.get(pf) or []
+        st["avg_score"] = round(sum(sc_list) / len(sc_list), 2) if sc_list else None
+        by_source_out[pf] = st
+
+    rank_fallback_count = sum(1 for v in kept_vids if v.get("rank_fallback"))
     result = {
         "run_id": run_id, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         "image": img_copy.name if img_copy else None, "brief": brief, "sources": list(platforms), "analysis": analysis,
         "filters": f, "options": options, **text,
         "groups": groups, "platform_links": links, **(extra or {}),
         "stats": {"queries": len(tasks), "raw": len(raw),
-                  "kept": sum(len(g["videos"]) for g in groups), "target": target_count,
-                  "eligible": sum(len(v) for v in eligible.values()),
+                  "kept": len(kept_vids), "target": target_count,
+                  "eligible": sum(len(v) for v in scored_eligible.values()),
+                  "rank_fallback": rank_fallback_count,
                   "filtered": {k: len(v) for k, v in dropped.items()},
+                  "stage_seconds": {"analyze": analyze_sec, "search": search_sec, "rank": rank_sec},
+                  "by_source": by_source_out,
                   "seconds": round(time.time() - t0, 1)},
         "errors": errors, "downloads": [],
     }
     save(result)
     part.done()
+    stats.log_video_search(result)
     progress(f"完成检索：保留 {result['stats']['kept']} 条参考视频"
+             + (f"（含 {rank_fallback_count} 条降级）" if rank_fallback_count else "")
              + (f"（目标 {target_count} 条）" if target_count else "") + f"，用时 {result['stats']['seconds']}s")
 
-    # 4. 可选下载
+    # 4. 可选下载（自动下载跳过 AI 评估降级条目）
     if download_mode != "none":
-        all_vids = sorted((v for g in groups for v in g["videos"]),
-                          key=lambda v: v.get("score", 0), reverse=True)
+        all_vids = sorted((v for g in groups for v in g["videos"] if not v.get("rank_fallback")),
+                          key=score_of, reverse=True)
         pick = all_vids if download_mode == "all" else all_vids[:download_top]
-        download_into(result, pick, max_height, progress)
+        if pick:
+            download_into(result, pick, max_height, progress)
     return result
 
 
 def _balanced(vids: list[dict], n: int, keep_order: bool = False) -> list[dict]:
-    """按平台轮流取结果，避免某个平台霸榜；默认最终按分数排序。"""
+    """按平台轮流取结果，避免某个平台霸榜；默认最终按分数排序（真实分优于降级条目）。"""
     queues: dict[str, list[dict]] = {}
     for v in vids:  # vids 已按分数降序
         queues.setdefault(v["platform"], []).append(v)
@@ -312,7 +542,9 @@ def _balanced(vids: list[dict], n: int, keep_order: bool = False) -> list[dict]:
         for q in queues.values():
             if q and len(picked) < n:
                 picked.append(q.pop(0))
-    return picked if keep_order else sorted(picked, key=lambda v: v.get("score", 0), reverse=True)
+    return picked if keep_order else sorted(
+        picked, key=lambda v: (not v.get("rank_fallback"), score_of(v)), reverse=True
+    )
 
 
 def download_into(result: dict, videos: list[dict], max_height: int = 720, progress=_noop) -> list[dict]:

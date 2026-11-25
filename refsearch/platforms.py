@@ -90,8 +90,11 @@ PLATFORMS = [
 KIND_NAMES = {"creative": "优秀创意（找“好”的标准）", "performance": "投放效果（找“有效”的标准）",
               "social": "用户真实反应", "visual": "视觉与镜头参考"}
 
-# 没有 access token 时 search_meta_ads 会渲染公开广告库页面取视频，两种模式都可直接抓
-next(p for p in PLATFORMS if p["name"] == "Meta 广告资料库")["fetch"] = searchers.search_meta_ads
+# 没有 access token 时 search_meta_ads 会渲染公开广告库页面取视频，两种模式都可直接抓；
+# 在线交互接口设 20s 槽位等待上限，浏览器繁忙时快速失败而不是挂死用户请求。
+next(p for p in PLATFORMS if p["name"] == "Meta 广告资料库")["fetch"] = (
+    lambda q, limit=8: searchers.search_meta_ads(q, limit, wait_timeout=20)
+)
 
 
 def platform_links(analysis: dict) -> list[dict]:

@@ -14,6 +14,7 @@ import re
 import threading
 import time
 import urllib.parse
+from contextlib import contextmanager
 
 import requests
 
@@ -21,6 +22,39 @@ from . import config
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
+
+# 线程局部调用元信息：reset_call_meta / last_call_meta 都在同一检索工作线程内完成；
+# bypass_cache 也作用于当前工作线程，由 pipeline.run_search(..., fresh=True) 在每个工作线程内显式进入。
+_CALL_META = threading.local()
+
+
+def reset_call_meta() -> None:
+    _CALL_META.cache_hit = False
+    _CALL_META.backend = None
+    _CALL_META.fallback_from_api = False
+
+
+def last_call_meta() -> dict:
+    return {
+        "cache_hit": bool(getattr(_CALL_META, "cache_hit", False)),
+        "backend": getattr(_CALL_META, "backend", None),
+        "fallback_from_api": bool(getattr(_CALL_META, "fallback_from_api", False)),
+    }
+
+
+def _cache_bypassed() -> bool:
+    return bool(getattr(_CALL_META, "bypass_cache", False))
+
+
+@contextmanager
+def bypass_cache(enabled: bool = True):
+    """在当前线程内临时绕过检索结果磁盘缓存（供 --fresh 基线评测与探针使用）。"""
+    prev = getattr(_CALL_META, "bypass_cache", False)
+    _CALL_META.bypass_cache = bool(enabled)
+    try:
+        yield
+    finally:
+        _CALL_META.bypass_cache = prev
 
 
 def _proxies(platform: str) -> dict | None:
@@ -57,6 +91,8 @@ def _yt_cache_key(query: str, limit: int, region: str = "", order: str = "") -> 
 
 
 def _yt_cache_get(query: str, limit: int, region: str = "", order: str = "") -> list[dict] | None:
+    if _cache_bypassed():
+        return None
     p = _YT_CACHE_DIR / f"{_yt_cache_key(query, limit, region, order)}.json"
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
@@ -64,16 +100,24 @@ def _yt_cache_get(query: str, limit: int, region: str = "", order: str = "") -> 
         return None
     if time.time() - d.get("t", 0) > config.YOUTUBE_CACHE_TTL:
         return None
-    return d.get("v")
+    v = d.get("v")
+    if v is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = d.get("backend") or "cache"
+        return [dict(x) for x in v]
+    return None
 
 
 def _yt_cache_put(query: str, limit: int, videos: list[dict],
-                  region: str = "", order: str = "") -> None:
+                  region: str = "", order: str = "", backend: str = "") -> None:
     try:
         _YT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         p = _YT_CACHE_DIR / f"{_yt_cache_key(query, limit, region, order)}.json"
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"t": time.time(), "v": videos}, ensure_ascii=False), encoding="utf-8")
+        payload = {"t": time.time(), "v": videos}
+        if backend:
+            payload["backend"] = backend
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp.replace(p)
     except OSError:
         pass
@@ -196,8 +240,9 @@ def _youtube_ytdlp(query: str, limit: int) -> list[dict]:
     import yt_dlp
 
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
-    if config.PROXY_URL:
-        opts["proxy"] = config.PROXY_URL
+    proxy = config.proxy_for("youtube")
+    if proxy:
+        opts["proxy"] = proxy
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
     out = []
@@ -215,25 +260,31 @@ def _youtube_ytdlp(query: str, limit: int) -> list[dict]:
     return out
 
 
-def search_youtube(query: str, limit: int = 8, region: str = "", order: str = "") -> list[dict]:
+def search_youtube(query: str, limit: int = 8, region: str = "", order: str = "",
+                   skip_api: bool = False) -> list[dict]:
     """YouTube 检索。
 
     region（ISO 国家码，如 US/KR/JP）和 order（date/rating/relevance/title/videoCount/viewCount）
-    只在配了 YOUTUBE_API_KEY 时生效；没 key 走 yt-dlp 时忽略，不会报错。
+    只在配了 YOUTUBE_API_KEY 且 skip_api=False 时生效；没 key 或 skip_api=True 走 yt-dlp 时忽略。
     想要"某国爆款榜"用它下面的 youtube_trending()，那个便宜 100 倍。
     """
     hit = _yt_cache_get(query, limit, region, order)
     if hit is not None:
         return hit
-    if config.YOUTUBE_API_KEY:
+    backend = "ytdlp"
+    if config.YOUTUBE_API_KEY and not skip_api:
         try:
             out = _youtube_api(query, limit, region, order)
+            backend = "api"
         except Exception:
+            _CALL_META.fallback_from_api = True
             out = _youtube_ytdlp(query, limit)
+            backend = "ytdlp"
     else:
         out = _youtube_ytdlp(query, limit)
+    _CALL_META.backend = backend
     if out:
-        _yt_cache_put(query, limit, out, region, order)
+        _yt_cache_put(query, limit, out, region, order, backend=backend)
     return out
 
 
@@ -309,16 +360,21 @@ def _gads_rpc(path: str, body: dict) -> dict:
 
 
 def _gads_advertiser(query: str) -> tuple[str, str] | None:
-    """关键词 → 广告主。品牌名通常在查询开头，所以从短到长试；都不行就当作域名查。"""
+    """关键词 → 广告主。品牌名通常在查询开头，所以从短到长试；都不行就当作域名查。
+    仅在接口正常返回 200 且确实无广告主时返回 None；全部请求报错或遇到 429 时向上抛出异常。"""
     words = query.split()
+    last_err: Exception | None = None
+    had_ok = False
     for q in dict.fromkeys([words[0] if words else query, " ".join(words[:2]), query]):
         if not q:
             continue
         try:
             j = _gads_rpc("/anji/_/rpc/SearchService/SearchSuggestions", {"1": q, "2": 10, "3": 0})
+            had_ok = True
         except Exception as e:
+            last_err = e
             if "429" in str(e):
-                return None
+                raise
             continue
         for s in j.get("1") or []:
             adv = s.get("1") or {}
@@ -327,7 +383,11 @@ def _gads_advertiser(query: str) -> tuple[str, str] | None:
     try:
         j = _gads_rpc("/anji/_/rpc/SearchService/SearchCreatives",
                       {"2": 40, "3": {"12": {"1": query}}, "7": {"1": 1}})
-    except Exception:
+        had_ok = True
+    except Exception as e:
+        last_err = e
+        if not had_ok or "429" in str(e):
+            raise
         return None
     for a in j.get("1") or []:
         if a.get("1"):
@@ -360,12 +420,17 @@ def _yt_meta(url: str) -> dict:
 
 
 def _gads_cache_get(query: str, limit: int) -> list[dict] | None:
+    if _cache_bypassed():
+        return None
     p = _GADS_CACHE_DIR / f"{hashlib.sha1(f'{query}|{limit}'.encode()).hexdigest()}.json"
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return d.get("v") if time.time() - d.get("t", 0) <= 21600 else None
+    if time.time() - d.get("t", 0) <= 21600 and d.get("v") is not None:
+        _CALL_META.cache_hit = True
+        return [dict(x) for x in d["v"]]
+    return None
 
 
 def _gads_cache_put(query: str, limit: int, videos: list[dict]) -> None:
@@ -380,21 +445,18 @@ def _gads_cache_put(query: str, limit: int, videos: list[dict]) -> None:
 
 
 def search_gads(query: str, limit: int = 8) -> list[dict]:
-    if time.time() < _GADS_BLOCK["until"]:
-        return []
     hit = _gads_cache_get(query, limit)
     if hit is not None:
         return hit
+    if time.time() < _GADS_BLOCK["until"]:
+        raise RuntimeError("Google 广告透明度触发 429 限流冷却中")
     adv = _gads_advertiser(query)
     if not adv:
         return []
     aid, name = adv
-    try:
-        j = _gads_rpc("/anji/_/rpc/SearchService/SearchCreatives",
-                      {"2": min(100, max(limit * 5, 40)),
-                       "3": {"12": {"1": "", "2": True}, "13": {"1": [aid]}}, "7": {"1": 1}})
-    except Exception:
-        return []
+    j = _gads_rpc("/anji/_/rpc/SearchService/SearchCreatives",
+                  {"2": min(100, max(limit * 5, 40)),
+                   "3": {"12": {"1": "", "2": True}, "13": {"1": [aid]}}, "7": {"1": 1}})
     items = [i for i in (j.get("1") or []) if i.get("4") == 3 and i.get("2")]
     items = items[:min(len(items), max(limit * 3, 12))]
 
@@ -444,11 +506,12 @@ def _meta_video(snapshot_url: str) -> str:
     return m.group(1).replace("\\/", "/") if m else ""
 
 
-def search_meta_ads(query: str, limit: int = 8) -> list[dict]:
+def search_meta_ads(query: str, limit: int = 8, wait_timeout: float = 90) -> list[dict]:
     hit = _gads_cache_get("meta:" + query, limit)
     if hit is not None:
         return hit
-    out = _meta_graph(query, limit) if config.META_AD_LIBRARY_TOKEN else _meta_scrape(query, limit)
+    out = (_meta_graph(query, limit) if config.META_AD_LIBRARY_TOKEN
+           else _meta_scrape(query, limit, wait_timeout=wait_timeout))
     if out:
         _gads_cache_put("meta:" + query, limit, out)
     return out
@@ -460,46 +523,55 @@ _META_CARD_ID = re.compile(r"Library ID:\s*(\d+)")
 _META_START = re.compile(r"Started running on (\w{3} \d{1,2}, \d{4})")
 
 
-def _meta_scrape(query: str, limit: int) -> list[dict]:
+def _meta_scrape(query: str, limit: int, wait_timeout: float = 90) -> list[dict]:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        return []
+        raise RuntimeError("服务器未安装 playwright，无法抓取 Meta 广告库")
+    from .resolve import _chrome_path
+
     country = (config.META_AD_LIBRARY_COUNTRIES or ["US"])[0].strip() or "US"
     url = ("https://www.facebook.com/ads/library/?active_status=active&ad_type=all"
            f"&country={country}&search_type=keyword_unordered&media_type=video&q={urllib.parse.quote(query)}")
     proxy = config.proxy_for("meta") or config.active_proxy()
     if proxy.startswith("socks5h://"):  # Chromium 不认 socks5h，它不支持代理侧解析 DNS
         proxy = "socks5://" + proxy[len("socks5h://"):]
-    try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True,
-                                         proxy={"server": proxy} if proxy else None)
-            page = browser.new_context(
-                locale="en-US", viewport={"width": 1400, "height": 1000},
-                user_agent=UA).new_page()
-            page.goto(url, timeout=90000, wait_until="domcontentloaded")
-            page.wait_for_timeout(8000)
-            for _ in range(2):  # 往下滚两屏，够 limit 条就停
-                page.mouse.wheel(0, 2500)
-                page.wait_for_timeout(2200)
-            raw = page.evaluate("""() => {
-              const cards = [];
-              for (const d of document.querySelectorAll('div')) {
-                const t = d.innerText || '';
-                if (!/Library ID:\\s*\\d+/.test(t) || t.length > 1200) continue;
-                const r = d.getBoundingClientRect();
-                cards.push({text: t, top: r.top, bottom: r.bottom});
-              }
-              const vids = [...document.querySelectorAll('video')].map(v => {
-                const r = v.getBoundingClientRect();
-                return {src: v.src || v.currentSrc || '', top: r.top, bottom: r.bottom};
-              });
-              return {cards, vids};
-            }""")
-            browser.close()
-    except Exception:
-        return []
+    with config.browser_slot(timeout=wait_timeout):
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(
+                    headless=True,
+                    executable_path=_chrome_path(),
+                    proxy={"server": proxy} if proxy else None,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                try:
+                    page = browser.new_context(
+                        locale="en-US", viewport={"width": 1400, "height": 1000},
+                        user_agent=UA).new_page()
+                    page.goto(url, timeout=90000, wait_until="domcontentloaded")
+                    page.wait_for_timeout(8000)
+                    for _ in range(2):  # 往下滚两屏，够 limit 条就停
+                        page.mouse.wheel(0, 2500)
+                        page.wait_for_timeout(2200)
+                    raw = page.evaluate("""() => {
+                      const cards = [];
+                      for (const d of document.querySelectorAll('div')) {
+                        const t = d.innerText || '';
+                        if (!/Library ID:\\s*\\d+/.test(t) || t.length > 1200) continue;
+                        const r = d.getBoundingClientRect();
+                        cards.push({text: t, top: r.top, bottom: r.bottom});
+                      }
+                      const vids = [...document.querySelectorAll('video')].map(v => {
+                        const r = v.getBoundingClientRect();
+                        return {src: v.src || v.currentSrc || '', top: r.top, bottom: r.bottom};
+                      });
+                      return {cards, vids};
+                    }""")
+                finally:
+                    browser.close()
+        except Exception as e:
+            raise RuntimeError(f"Meta 广告库抓取失败：{str(e)[:200]}") from e
 
     out, seen = [], set()
     for v in raw.get("vids") or []:
@@ -724,7 +796,9 @@ def _platform_of(url: str) -> str:
 
 def _bing_videos(host: str, query: str, limit: int, only: str | None = None) -> list[dict]:
     with _bing_lock:
-        t = _bing_session.get(f"https://{host}/videos/search", params={"q": query}, timeout=15).text
+        r = _bing_session.get(f"https://{host}/videos/search", params={"q": query}, timeout=15)
+    r.raise_for_status()
+    t = r.text
     out, seen = [], set()
     for raw in re.findall(r'vrhm="([^"]+)"', t):
         try:
@@ -769,15 +843,24 @@ def _title_matches(title: str, query: str) -> bool:
 def _bing_site(query: str, limit: int, only: str, suffixes: tuple[str, ...],
                host: str = "cn.bing.com") -> list[dict]:
     """借必应视频检索某个站点：依次尝试几种后缀写法，只保留标题含关键词的结果。
-    必应对个别写法会“跑偏”（返回无关视频），所以要做相关性过滤并换写法补足。"""
+    必应对个别写法会“跑偏”（返回无关视频），所以要做相关性过滤并换写法补足；
+    各后缀单独容错，仅当全部后缀均报错且未拿到任何结果时才向上抛异常。"""
     out, seen = [], set()
+    last_err: Exception | None = None
     for suffix in suffixes:
-        for v in _bing_videos(host, f"{query} {suffix}", limit * 3, only=only):
+        try:
+            vids = _bing_videos(host, f"{query} {suffix}", limit * 3, only=only)
+        except Exception as e:
+            last_err = e
+            continue
+        for v in vids:
             if v["url"] not in seen and _title_matches(v["title"], query):
                 seen.add(v["url"])
                 out.append(v)
         if len(out) >= min(3, limit):
             break
+    if not out and last_err is not None:
+        raise last_err
     return out[:limit]
 
 
@@ -1116,8 +1199,10 @@ _direct.headers.update({"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;
 
 def search_youku(query: str, limit: int = 8) -> list[dict]:
     """优酷搜索接口：收录大量电视广告（卫视/央视播出版）。"""
-    j = _direct.get("https://search.youku.com/api/search", params={"keyword": query, "pg": 1},
-                    timeout=15).json()
+    r = _direct.get("https://search.youku.com/api/search", params={"keyword": query, "pg": 1},
+                    timeout=15)
+    r.raise_for_status()
+    j = r.json()
     out = []
     for comp in j.get("pageComponentList") or []:
         for block in (comp.get("componentMap") or {}).values():
@@ -1148,8 +1233,9 @@ def _acfun_title(log: str) -> str | None:
 
 
 def search_acfun(query: str, limit: int = 8) -> list[dict]:
-    t = _direct.get("https://www.acfun.cn/search", params={"keyword": query}, timeout=15).text
-    t = t.replace('\\"', '"').replace("\\/", "/")
+    r = _direct.get("https://www.acfun.cn/search", params={"keyword": query}, timeout=15)
+    r.raise_for_status()
+    t = r.text.replace('\\"', '"').replace("\\/", "/")
     return _parse_acfun(t, limit)
 
 
@@ -1172,7 +1258,9 @@ def search_digitaling(query: str, limit: int = 8) -> list[dict]:
     # 数英本身就是广告库，关键词里的“广告/TVC”等词反而会让结果变少
     kw = " ".join(w for w in query.split()
                   if not re.fullmatch(r"(广告片?|TVC|tvc|创意|短片|宣传片|视频|获奖)", w)) or query
-    t = _direct.get("https://www.digitaling.com/search/projects", params={"kw": kw}, timeout=15).text
+    r = _direct.get("https://www.digitaling.com/search/projects", params={"kw": kw}, timeout=15)
+    r.raise_for_status()
+    t = r.text
     out, seen = [], set()
     pat = (r'<a href="(https://www\.digitaling\.com/projects/(\d+)\.html)"[^>]*class="thumb[^"]*">'
            r'\s*<img src="([^"]*)" alt="([^"]*)"')  # 标题含 <em> 高亮，不能用 [^>]* 跨过去
@@ -1189,10 +1277,12 @@ def search_digitaling(query: str, limit: int = 8) -> list[dict]:
 
 
 def search_dailymotion(query: str, limit: int = 8) -> list[dict]:
-    j = _direct.get("https://api.dailymotion.com/videos", params={
+    r = _direct.get("https://api.dailymotion.com/videos", params={
         "search": query, "limit": limit,
         "fields": "id,title,duration,views_total,thumbnail_480_url,owner.screenname,created_time"},
-        timeout=15).json()
+        timeout=15)
+    r.raise_for_status()
+    j = r.json()
     return [_video("Dailymotion", v["id"], f"https://www.dailymotion.com/video/{v['id']}", v["title"],
                    v.get("owner.screenname", ""), v.get("duration"), v.get("views_total"),
                    v.get("thumbnail_480_url", ""), "",

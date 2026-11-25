@@ -69,6 +69,7 @@ class Source(BaseModel):
     name: str
     group: str = Field(description="国内视频 / 海外视频 / 广告案例库")
     languages: list[str] = Field(description="该渠道使用的关键词语言")
+    default: bool = Field(True, description="不传 sources 时是否默认参与检索")
 
 
 class Filters(BaseModel):
@@ -207,7 +208,8 @@ class Video(BaseModel):
     views: int | None
     thumbnail: str
     published: str
-    score: float = Field(description="AI 参考价值评分 0~10")
+    score: float | None = Field(None, description="AI 参考价值评分 0~10；仅 include_fallback=true 返回降级条目时可能为 null")
+    rank_fallback: bool = Field(False, description="true 表示该条因 AI 评估超时/失败而降级保留，未经过 AI 打分")
     is_ad: bool | None = Field(description="是否为广告正片")
     video_type: str | None = Field(description="视频类型 key（AI 判断），见 GET /video-types；other 为其他")
     video_type_name: str | None
@@ -324,20 +326,36 @@ def task_out(t: dict, base: str) -> dict:
     }
 
 
-def run_out(r: dict, base: str) -> dict:
+def run_out(r: dict, base: str, include_fallback: bool = False) -> dict:
     dl = {d["url"]: d for d in r.get("downloads", [])}
     rid = r["run_id"]
 
     def video(v):
         d = dl.get(v["url"])
+        fb = bool(v.get("rank_fallback"))
         return {**{k: v.get(k) for k in ("platform", "url", "title", "channel", "duration", "views",
                                           "thumbnail", "published", "is_ad", "reason")},
-                "score": v.get("score", 0), "reference": v.get("reference", ""),
+                "score": None if fb else (v.get("score") if v.get("score") is not None else 0),
+                "rank_fallback": fb,
+                "reference": v.get("reference", ""),
                 "video_type": v.get("vtype"), "video_type_name": flt.TYPE_NAMES.get(v.get("vtype")),
                 "embed_url": player.embed_url(v["url"]),
                 "download": None if not d else {
                     "ok": d["ok"], "size_mb": d.get("size_mb", 0), "error": d.get("error"),
                     "file_url": _file(base, rid, d["file"]) if d.get("file") else None}}
+
+    dimensions = []
+    for g in r["groups"]:
+        vids = g["videos"] if include_fallback else [v for v in g["videos"] if not v.get("rank_fallback")]
+        dimensions.append({
+            **{k: g.get(k) for k in ("key", "name", "what_to_learn")},
+            "queries_zh": g.get("queries_zh", []), "queries_en": g.get("queries_en", []),
+            "pending": bool(g.get("pending")),
+            "videos": [video(v) for v in vids],
+        })
+    stats_out = dict(r.get("stats", {}))
+    if not include_fallback and "kept" in stats_out:
+        stats_out["kept"] = sum(len(d["videos"]) for d in dimensions)
 
     return {
         "run_id": rid, "created_at": r.get("created", ""), "external_id": r.get("external_id"),
@@ -346,16 +364,13 @@ def run_out(r: dict, base: str) -> dict:
         "product_image_url": _file(base, rid, r.get("image", "product.jpg")) if r.get("image", "product.jpg") else None,
         "report_url": _file(base, rid, "report.md"),
         "product": r["analysis"].get("product", {}),
-        "dimensions": [{**{k: g.get(k) for k in ("key", "name", "what_to_learn")},
-                        "queries_zh": g.get("queries_zh", []), "queries_en": g.get("queries_en", []),
-                        "pending": bool(g.get("pending")),
-                        "videos": [video(v) for v in g["videos"]]} for g in r["groups"]],
+        "dimensions": dimensions,
         "reference_platforms": [{**{k: p.get(k, "") for k in ("name", "kind", "kind_name", "learn", "query")},
                                  "search_url": p["url"], "direct": "fetch" in next(
                                      (x for x in platforms.PLATFORMS if x["name"] == p["name"]), {})}
                                 for p in r.get("platform_links", [])],
         "filters": flt.normalize(r.get("filters")), "options": r.get("options") or {},
-        "stats": r.get("stats", {}), "errors": r.get("errors", []),
+        "stats": stats_out, "errors": r.get("errors", []),
         "edge_notes": edge.load(rid),
     }
 
@@ -497,7 +512,8 @@ def list_video_types():
 
 @router.get("/sources", response_model=list[Source], summary="检索渠道列表", tags=["基础"])
 def list_sources():
-    return [{"key": k, "name": v[2], "group": v[3], "languages": list(v[1])} for k, v in SOURCES.items()]
+    return [{"key": k, "name": v[2], "group": v[3], "languages": list(v[1]),
+             "default": k in pipeline.DEFAULT_SOURCES} for k, v in SOURCES.items()]
 
 
 @router.post("/searches", response_model=TaskCreated, status_code=202, tags=["检索"],
@@ -592,8 +608,10 @@ def list_tasks(request: Request, limit: int = Query(20, ge=1, le=100), who: str 
 
 
 @router.get("/runs/{run_id}", response_model=Run, tags=["结果"], summary="获取检索结果")
-def get_run(run_id: str, request: Request, who: str = Depends(client)):
-    return run_out(_own_run(run_id, who), _base(request))
+def get_run(run_id: str, request: Request,
+            include_fallback: bool = Query(False, description="是否包含因 AI 评估失败而降级保留的未评分条目（true 时 score 可能为 null）"),
+            who: str = Depends(client)):
+    return run_out(_own_run(run_id, who), _base(request), include_fallback=include_fallback)
 
 
 class PartialRun(BaseModel):
@@ -607,7 +625,9 @@ class PartialRun(BaseModel):
 
 @router.get("/runs/{run_id}/partial", response_model=PartialRun, tags=["结果"],
             summary="检索进行中的中间结果（可提前渲染）")
-def get_partial(run_id: str, request: Request, who: str = Depends(client)):
+def get_partial(run_id: str, request: Request,
+                include_fallback: bool = Query(False, description="是否包含 AI 评估降级条目"),
+                who: str = Depends(client)):
     try:
         done = pipeline.load(run_id)
     except (FileNotFoundError, ValueError):
@@ -615,13 +635,15 @@ def get_partial(run_id: str, request: Request, who: str = Depends(client)):
     if done:
         if done.get("client") != who:
             raise ApiError(404, "not_found", "检索结果不存在")
-        return {"complete": True, "percent": 100, "stage": "完成", "searched": {}, "run": run_out(done, _base(request))}
+        return {"complete": True, "percent": 100, "stage": "完成", "searched": {},
+                "run": run_out(done, _base(request), include_fallback=include_fallback)}
     r = pipeline.load_partial(run_id)
     if not r or r.get("client") != who:
         raise ApiError(404, "not_found", "检索结果不存在或已结束")
     pg = r.get("progress", {})
     return {"complete": False, "percent": pg.get("pct", 0), "stage": pg.get("stage", ""),
-            "searched": r.get("searched", {}), "run": run_out(r, _base(request)) if r.get("analysis") else None}
+            "searched": r.get("searched", {}),
+            "run": run_out(r, _base(request), include_fallback=include_fallback) if r.get("analysis") else None}
 
 
 @router.get("/runs", response_model=list[RunSummary], tags=["结果"], summary="历史检索（最新在前）")
@@ -639,7 +661,7 @@ def list_runs(request: Request, limit: int = Query(20, ge=1, le=200), who: str =
                     "external_id": r.get("external_id"), "brief": r.get("brief", ""),
                     "query": r.get("query"), "query_type": r.get("query_type"),
                     "product": p.get("name", ""), "category": p.get("category", ""),
-                    "kept": sum(len(g["videos"]) for g in r.get("groups", [])),
+                    "kept": sum(1 for g in r.get("groups", []) for v in g.get("videos", []) if not v.get("rank_fallback")),
                     "product_image_url": _file(base, r["run_id"], r.get("image", "product.jpg"))
                     if r.get("image", "product.jpg") else None})
         if len(out) >= limit:
@@ -674,8 +696,8 @@ def create_download(run_id: str, p: DownloadCreate, request: Request, who: str =
     if p.urls:
         vids = pipeline.find_videos(r, p.urls)
     elif p.top:
-        vids = sorted((v for g in r["groups"] for v in g["videos"]),
-                      key=lambda v: v.get("score", 0), reverse=True)[:p.top]
+        vids = sorted((v for g in r["groups"] for v in g["videos"] if not v.get("rank_fallback")),
+                      key=pipeline.score_of, reverse=True)[:p.top]
     else:
         raise ApiError(400, "invalid_request", "urls 与 top 至少传一个")
     if not vids:

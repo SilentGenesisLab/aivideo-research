@@ -44,7 +44,8 @@ def write_markdown(result: dict, path: Path) -> None:
         for v in g["videos"]:
             title = v["title"].replace("|", "/")
             ref = (v.get("reference") or "").replace("|", "/")
-            L.append(f"| {v.get('score','-')} | {filters.TYPE_NAMES.get(v.get('vtype'), '-')} | {v['platform']} | [{title}]({v['url']}) | "
+            sc = "降级" if v.get("rank_fallback") or v.get("score") is None else str(v["score"])
+            L.append(f"| {sc} | {filters.TYPE_NAMES.get(v.get('vtype'), '-')} | {v['platform']} | [{title}]({v['url']}) | "
                      f"{_dur(v.get('duration'))} | {_views(v.get('views'))} | {ref} |")
         L.append("")
     L += ["## 参考平台（需手动浏览）", "", "| 平台 | 类型 | 参考什么 | 直达搜索 |", "|---|---|---|---|"]

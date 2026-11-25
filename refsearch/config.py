@@ -1,8 +1,28 @@
 """配置：从 .env / 环境变量读取，不在代码里写死任何密钥。"""
 import os
+import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _env_int(name: str, default: int, lo: int = 1, hi: int | None = None) -> int:
+    """容错读取整数环境变量：空值、非法字符串或越界时打印告警并安全回退默认值，不拖崩启动。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        print(f"[config] 环境变量 {name}={raw!r} 不是有效整数，回退默认值 {default}", file=sys.stderr)
+        return default
+    if val < lo or (hi is not None and val > hi):
+        clamped = max(lo, min(hi, val) if hi is not None else val)
+        print(f"[config] 环境变量 {name}={val} 超出范围 [{lo}, {hi}]，已调整为 {clamped}", file=sys.stderr)
+        return clamped
+    return val
 
 
 def _load_dotenv(path: Path) -> None:
@@ -30,6 +50,30 @@ DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.co
 # deepseek-flash 支持图片输入；deepseek-v4-pro 只支持文本
 VISION_MODEL = os.environ.get("VISION_MODEL", "deepseek-flash")
 TEXT_MODEL = os.environ.get("TEXT_MODEL", "deepseek-flash")
+# 单进程 DeepSeek 最大并发数（多进程部署时总并发为 进程数 × LLM_MAX_CONCURRENCY）
+LLM_MAX_CONCURRENCY = _env_int("LLM_MAX_CONCURRENCY", 8, lo=1, hi=64)
+
+
+class BrowserBusyError(TimeoutError):
+    """全进程无头浏览器并发槽位繁忙（等待超时），区别于渠道本身故障。"""
+
+
+# 一台小内存机器（961MB）开一个无头 Chromium 约占 300~500MB；
+# 抖音解析（resolve）、TikTok 关键词发现（discover）与 Meta 广告库抓取（searchers）共用此槽位。
+BROWSER_MAX_CONCURRENCY = _env_int("BROWSER_MAX_CONCURRENCY", 1, lo=1, hi=4)
+BROWSER_SEM = threading.BoundedSemaphore(BROWSER_MAX_CONCURRENCY)
+
+
+@contextmanager
+def browser_slot(timeout: float | None = None):
+    """获取全进程共享无头浏览器槽位；超时抛 BrowserBusyError。"""
+    acquired = BROWSER_SEM.acquire(timeout=timeout) if timeout is not None else BROWSER_SEM.acquire()
+    if not acquired:
+        raise BrowserBusyError(f"无头浏览器并发槽位繁忙（等待超过 {timeout}s）")
+    try:
+        yield
+    finally:
+        BROWSER_SEM.release()
 
 # 可选：已登录 B 站的 cookie 字符串（至少含 SESSDATA），可显著降低搜索风控
 BILIBILI_COOKIE = os.environ.get("BILIBILI_COOKIE", "")

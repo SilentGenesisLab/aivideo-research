@@ -1,6 +1,7 @@
 """数据看板：接口调用日志（SQLite）、全部检索结果的视频库索引、概览统计。"""
 import json
 import sqlite3
+import sys
 import threading
 import time
 from collections import Counter, defaultdict
@@ -12,6 +13,9 @@ DB = config.RUNS_DIR / "_stats.sqlite3"
 KEEP_DAYS = 90
 WEB = "网页"
 _lock = threading.Lock()
+_inited_db: str | None = None
+_vs_writes = 0
+_last_prune = 0.0
 
 
 # ---------------- 接口调用日志 ----------------
@@ -22,13 +26,15 @@ def _conn():
 
 
 def init():
+    global _inited_db, _last_prune
     DB.parent.mkdir(parents=True, exist_ok=True)
     with _lock, _conn() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS requests (
             ts REAL, day TEXT, client TEXT, method TEXT, route TEXT, path TEXT,
             status INTEGER, ms INTEGER, ip TEXT)""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_req_ts ON requests(ts)")
-        c.execute("DELETE FROM requests WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
+        cutoff = time.time() - KEEP_DAYS * 86400
+        c.execute("DELETE FROM requests WHERE ts < ?", (cutoff,))
         # 全域搜索：批次级汇总 + 逐站明细。requests 只有状态码，看不出"哪一站变薄了"
         c.execute("""CREATE TABLE IF NOT EXISTS page_searches (
             ts REAL, day TEXT, batch_id TEXT, client TEXT, query TEXT, ip TEXT,
@@ -41,17 +47,48 @@ def init():
             batch_id TEXT, ts REAL, site TEXT, ok INTEGER, count INTEGER,
             error_class TEXT, ms INTEGER, start_ts REAL, end_ts REAL,
             raw_count INTEGER)""")
-        # 老库补列（2026-11-19 之前建的没有这两列）
+        # D1 参考视频检索：任务级汇总 + 逐渠道明细（region/languages 面向 Phase 2 预留）
+        c.execute("""CREATE TABLE IF NOT EXISTS video_searches (
+            ts REAL, day TEXT, run_id TEXT, client TEXT, mode TEXT, query TEXT,
+            depth TEXT, target_count INTEGER, sources_count INTEGER,
+            raw_count INTEGER, eligible_count INTEGER, kept_count INTEGER,
+            error_count INTEGER, rank_fallback INTEGER,
+            analyze_ms INTEGER, search_ms INTEGER, rank_ms INTEGER, total_ms INTEGER,
+            region TEXT, languages TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS video_search_sources (
+            run_id TEXT, ts REAL, day TEXT, source TEXT,
+            tasks INTEGER, ok_tasks INTEGER, error_tasks INTEGER, zero_tasks INTEGER,
+            skipped_tasks INTEGER, cache_hits INTEGER,
+            raw_count INTEGER, kept_count INTEGER, unique_kept INTEGER,
+            avg_ms INTEGER, max_ms INTEGER)""")
+        # 老库补列
         for tbl, col in (("page_searches", "sites_dropped_filter INTEGER"),
                          ("page_searches", "sites_rate_limited INTEGER"),
-                         ("page_search_sites", "raw_count INTEGER")):
+                         ("page_search_sites", "raw_count INTEGER"),
+                         ("video_searches", "region TEXT"),
+                         ("video_searches", "languages TEXT"),
+                         ("video_search_sources", "skipped_tasks INTEGER"),
+                         ("video_search_sources", "cache_hits INTEGER"),
+                         ("video_search_sources", "unique_kept INTEGER")):
             cols = {r[1] for r in c.execute("PRAGMA table_info(%s)" % tbl)}
             if col.split()[0] not in cols:
                 c.execute("ALTER TABLE %s ADD COLUMN %s" % (tbl, col))
         c.execute("CREATE INDEX IF NOT EXISTS idx_ps_ts ON page_searches(ts)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_pss_batch ON page_search_sites(batch_id)")
-        c.execute("DELETE FROM page_searches WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
-        c.execute("DELETE FROM page_search_sites WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vs_ts ON video_searches(ts)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vss_ts ON video_search_sources(ts)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vss_run ON video_search_sources(run_id)")
+        c.execute("DELETE FROM page_searches WHERE ts < ?", (cutoff,))
+        c.execute("DELETE FROM page_search_sites WHERE ts < ?", (cutoff,))
+        c.execute("DELETE FROM video_searches WHERE ts < ?", (cutoff,))
+        c.execute("DELETE FROM video_search_sources WHERE ts < ?", (cutoff,))
+        _inited_db = str(DB)
+        _last_prune = time.time()
+
+
+def _ensure_init():
+    if _inited_db != str(DB):
+        init()
 
 
 def log_request(client: str, method: str, route: str, path: str, status: int, ms: int, ip: str):
@@ -98,6 +135,103 @@ def log_page_search(client: str, ip: str, query: str, by_site: list[dict], sites
                   b.get("raw_count")) for b in by_site])
     except sqlite3.Error:
         pass
+
+
+def log_video_search(result: dict) -> None:
+    """记录一次 D1 参考视频检索的汇总与逐渠道遥测指标；任何异常均静默记日志，绝不中断检索。"""
+    global _vs_writes, _last_prune
+    try:
+        if result.get("eval_run"):
+            return
+        _ensure_init()
+        now = time.time()
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        st = result.get("stats") or {}
+        stage = st.get("stage_seconds") or {}
+        opts = result.get("options") or {}
+        mode = result.get("query_type") if result.get("query") else "image"
+        query_label = (result.get("query") or result.get("brief")
+                       or (result.get("analysis") or {}).get("product", {}).get("name") or "")[:200]
+        region = str(result.get("region") or opts.get("region") or "")[:32]
+        langs_val = result.get("languages") or opts.get("languages") or ""
+        languages = ",".join(langs_val) if isinstance(langs_val, (list, tuple)) else str(langs_val)[:64]
+        by_source = st.get("by_source") or {}
+        rows = by_source.values() if isinstance(by_source, dict) else by_source
+        with _lock, _conn() as c:
+            c.execute(
+                "INSERT INTO video_searches VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (now, day, result.get("run_id", ""), result.get("client") or WEB, mode, query_label,
+                 opts.get("depth") or "standard", opts.get("target_count") or 0,
+                 len(result.get("sources") or []), st.get("raw") or 0, st.get("eligible") or 0,
+                 st.get("kept") or 0, len(result.get("errors") or []), st.get("rank_fallback") or 0,
+                 int(round((stage.get("analyze") or 0) * 1000)),
+                 int(round((stage.get("search") or 0) * 1000)),
+                 int(round((stage.get("rank") or 0) * 1000)),
+                 int(round((st.get("seconds") or 0) * 1000)),
+                 region, languages),
+            )
+            c.executemany(
+                "INSERT INTO video_search_sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [(result.get("run_id", ""), now, day, b.get("source", ""),
+                  b.get("tasks") or 0, b.get("ok_tasks") or 0, b.get("error_tasks") or 0,
+                  b.get("zero_tasks") or 0, b.get("skipped_tasks") or 0, b.get("cache_hits") or 0,
+                  b.get("raw") or 0, b.get("kept") or 0, b.get("unique_kept") or 0,
+                  b.get("avg_ms") or 0, b.get("max_ms") or 0)
+                 for b in rows if isinstance(b, dict) and b.get("source")],
+            )
+            _vs_writes += 1
+            if _vs_writes % 50 == 0 or (now - _last_prune) > 86400:
+                cutoff = now - KEEP_DAYS * 86400
+                c.execute("DELETE FROM video_searches WHERE ts < ?", (cutoff,))
+                c.execute("DELETE FROM video_search_sources WHERE ts < ?", (cutoff,))
+                _last_prune = now
+    except Exception as e:
+        print(f"[stats] log_video_search 写入失败：{e}", file=sys.stderr)
+
+
+def video_search_health(days: int = 7) -> dict:
+    """按渠道聚合近 N 天 D1 检索健康指标（报错率、零结果率、跳过数、缓存命中率、耗时、召回转化）。"""
+    _ensure_init()
+    since = time.time() - days * 86400
+    with _conn() as c:
+        summary = dict(c.execute("""
+            SELECT COUNT(*) runs,
+                   COALESCE(SUM(raw_count), 0) raw_total,
+                   COALESCE(SUM(kept_count), 0) kept_total,
+                   COALESCE(SUM(rank_fallback), 0) fallback_total,
+                   COALESCE(SUM(error_count), 0) errors_total,
+                   CAST(COALESCE(AVG(analyze_ms), 0) AS INT) avg_analyze_ms,
+                   CAST(COALESCE(AVG(search_ms), 0) AS INT) avg_search_ms,
+                   CAST(COALESCE(AVG(rank_ms), 0) AS INT) avg_rank_ms,
+                   CAST(COALESCE(AVG(total_ms), 0) AS INT) avg_total_ms
+            FROM video_searches WHERE ts >= ?""", (since,)).fetchone())
+        rows = [dict(r) for r in c.execute("""
+            SELECT source,
+                   COUNT(DISTINCT run_id) runs,
+                   SUM(tasks) tasks,
+                   SUM(ok_tasks) ok_tasks,
+                   SUM(error_tasks) error_tasks,
+                   SUM(zero_tasks) zero_tasks,
+                   SUM(skipped_tasks) skipped_tasks,
+                   SUM(cache_hits) cache_hits,
+                   SUM(raw_count) raw_count,
+                   SUM(kept_count) kept_count,
+                   SUM(unique_kept) unique_kept,
+                   CAST(AVG(CASE WHEN (ok_tasks + error_tasks) > 0 THEN avg_ms END) AS INT) avg_ms,
+                   MAX(max_ms) max_ms
+            FROM video_search_sources WHERE ts >= ?
+            GROUP BY source ORDER BY tasks DESC""", (since,))]
+    for r in rows:
+        executed = (r["ok_tasks"] or 0) + (r["error_tasks"] or 0)
+        ok = r["ok_tasks"] or 0
+        raw = r["raw_count"] or 0
+        r["error_rate"] = round((r["error_tasks"] or 0) / executed, 4) if executed else 0.0
+        r["zero_rate"] = round((r["zero_tasks"] or 0) / ok, 4) if ok else 0.0
+        r["cache_hit_rate"] = round((r["cache_hits"] or 0) / ok, 4) if ok else 0.0
+        r["kept_rate"] = round((r["kept_count"] or 0) / raw, 4) if raw else 0.0
+        r["avg_ms"] = r["avg_ms"] or 0
+        r["max_ms"] = r["max_ms"] or 0
+    return {"days": days, "summary": summary, "by_source": rows}
 
 
 def api_usage(days: int = 7) -> dict:
@@ -160,13 +294,21 @@ def _load_index():
             continue
         p = r.get("analysis", {}).get("product", {})
         dl = {d["url"]: d for d in r.get("downloads", [])}
+        if r.get("eval_run"):
+            continue
         who = r.get("client") or WEB
         run = {"run_id": r["run_id"], "created": r.get("created", ""), "client": who,
                "product": p.get("name", ""), "brand": p.get("brand", ""), "category": p.get("category", ""),
                "brief": r.get("brief", ""), "sources": r.get("sources", []), "stats": r.get("stats", {}),
-               "kept": 0, "downloads_ok": sum(1 for d in dl.values() if d.get("ok")), "downloads": len(dl)}
+               "kept": 0, "kept_fallback": 0,
+               "downloads_ok": sum(1 for d in dl.values() if d.get("ok")), "downloads": len(dl)}
         for g in r.get("groups", []):
             for v in g.get("videos", []):
+                run["kept"] += 1
+                # AI 评估失败降级保留的未打分条目不入共享视频库与评分分布统计
+                if v.get("rank_fallback") or v.get("score") is None:
+                    run["kept_fallback"] += 1
+                    continue
                 d = dl.get(v["url"])
                 videos.append({
                     "run_id": r["run_id"], "created": run["created"], "client": who,
@@ -178,7 +320,6 @@ def _load_index():
                     "vtype": (vt := v.get("vtype") or filters.guess_type(v)), "vtype_name": filters.TYPE_NAMES[vt],
                     "vtype_guessed": not v.get("vtype"),
                     "local": f"/runs/{r['run_id']}/{d['file']}" if d and d.get("ok") else ""})
-                run["kept"] += 1
         runs.append(run)
     _index.update(sig=sig, runs=runs, videos=videos)
     return _index

@@ -222,6 +222,11 @@ def admin_api_usage(days: int = 7, client: str = "", errors_only: bool = False, 
             "recent": stats.recent_requests(min(max(limit, 1), 500), client, errors_only)}
 
 
+@app.get("/api/admin/source-health")
+def admin_source_health(days: int = 7):
+    return stats.video_search_health(min(max(days, 1), 90))
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True}
@@ -229,7 +234,11 @@ def health():
 
 @app.get("/api/sources")
 def sources():
-    return [{"key": k, "name": v[2], "group": v[3], "languages": list(v[1])} for k, v in SOURCES.items()]
+    return [{
+        "key": k, "name": v[2], "group": v[3], "languages": list(v[1]),
+        "default": k in pipeline.DEFAULT_SOURCES,
+        "slow": pipeline.is_slow_source(k),
+    } for k, v in SOURCES.items()]
 
 
 @app.get("/api/depths")
@@ -357,7 +366,7 @@ async def search(image: UploadFile = File(...), brief: str = Form(""),
     UPLOADS.mkdir(parents=True, exist_ok=True)
     tmp = UPLOADS / f"{uuid.uuid4().hex}{suffix}"
     tmp.write_bytes(data)
-    pfs = tuple(p for p in platforms.split(",") if p in pipeline.DEFAULT_SOURCES) or pipeline.DEFAULT_SOURCES
+    pfs = tuple(p for p in platforms.split(",") if p in SOURCES) or pipeline.DEFAULT_SOURCES
     f = _filters(filters)
     min_score = min(max(min_score, 0), 10)
 

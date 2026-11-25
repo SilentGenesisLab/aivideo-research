@@ -1,0 +1,96 @@
+{
+  "version": "1.0",
+  "description": "D1 搜索质量评测基准集：覆盖国内/欧美/日韩市场的品牌与产品文字检索，并预留图片检索槽位供 Phase 1 基线与 Phase 2 地区语言定制化 A/B 对比使用。",
+  "cases": [
+    {
+      "id": "cn_beverage_brand",
+      "mode": "text",
+      "query": "三顿半",
+      "query_type": "brand",
+      "brief": "精品速溶咖啡品牌广告与爆款短片",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "cn_beverage_product",
+      "mode": "text",
+      "query": "无糖气泡水",
+      "query_type": "product",
+      "brief": "30秒清爽饮料 TVC，面向城市年轻白领",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "cn_beauty_product",
+      "mode": "text",
+      "query": "抗老精华液",
+      "query_type": "product",
+      "brief": "护肤功效与质感展示，兼顾 TVC 与达人种草",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "cn_tech_product",
+      "mode": "text",
+      "query": "降噪蓝牙耳机",
+      "query_type": "product",
+      "brief": "通勤降噪痛点与沉浸音质表现",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "us_sportswear_brand",
+      "mode": "text",
+      "query": "Nike",
+      "query_type": "brand",
+      "brief": "Brand anthem and athletic commercial spots",
+      "target_market": "US",
+      "target_languages": ["en"]
+    },
+    {
+      "id": "us_coffee_brand",
+      "mode": "text",
+      "query": "Oatly",
+      "query_type": "brand",
+      "brief": "Playful oat milk brand commercials and campaigns",
+      "target_market": "US",
+      "target_languages": ["en"]
+    },
+    {
+      "id": "jp_skincare_brand",
+      "mode": "text",
+      "query": "Shiseido",
+      "query_type": "brand",
+      "brief": "日本护肤品牌 TVC 与美学叙事广告",
+      "target_market": "JP",
+      "target_languages": ["ja", "en"]
+    },
+    {
+      "id": "kr_beauty_brand",
+      "mode": "text",
+      "query": "Laneige",
+      "query_type": "brand",
+      "brief": "韩国美妆护肤广告与水润妆效短片",
+      "target_market": "KR",
+      "target_languages": ["ko", "en"]
+    },
+    {
+      "id": "cn_img_beverage",
+      "mode": "image",
+      "optional": true,
+      "image": "tests/eval_images/sample_beverage.jpg",
+      "brief": "30秒TVC，年轻白领，零糖清爽",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "us_img_skincare",
+      "mode": "image",
+      "optional": true,
+      "image": "tests/eval_images/sample_skincare.jpg",
+      "brief": "Premium skincare brand commercial",
+      "target_market": "US",
+      "target_languages": ["en"]
+    }
+  ]
+}

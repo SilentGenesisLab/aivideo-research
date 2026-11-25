@@ -52,8 +52,9 @@ class ResolveError(RuntimeError):
     pass
 
 
-# 一台机器 961MB 内存，开一个无头浏览器就占 300~500MB，抖音解析串行执行
-_DOUYIN_LOCK = threading.Lock()
+# 一台机器 961MB 内存，开一个无头浏览器就占 300~500MB；与 discover / meta_ads 共用全进程槽位
+_DOUYIN_LOCK = config.BROWSER_SEM
+_DOUYIN_WAIT_TIMEOUT = 25
 
 # 解析结果缓存：直链会过期，且页面 URL 就是同一作品
 _CACHE: dict[str, tuple[float, dict]] = {}
@@ -330,22 +331,25 @@ def _douyin(url: str) -> dict:
         found["cover"] = ((v.get("cover") or {}).get("url_list") or [""])[0]
         found["duration"] = round((v.get("duration") or 0) / 1000, 2)
 
-    with _DOUYIN_LOCK:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, executable_path=_chrome_path(),
-                                        args=["--disable-blink-features=AutomationControlled",
-                                              "--no-sandbox"])
-            try:
-                ctx = browser.new_context(user_agent=UA, locale="zh-CN",
-                                          viewport={"width": 1280, "height": 860})
-                ctx.add_cookies([x for x in _netscape(ck) if "douyin" in x["domain"]])
-                page = ctx.new_page()
-                page.on("response", on_response)
-                page.goto(f"https://www.douyin.com/video/{video_id}",
-                          wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(6000)
-            finally:
-                browser.close()
+    try:
+        with config.browser_slot(timeout=_DOUYIN_WAIT_TIMEOUT):
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True, executable_path=_chrome_path(),
+                                            args=["--disable-blink-features=AutomationControlled",
+                                                  "--no-sandbox", "--disable-dev-shm-usage"])
+                try:
+                    ctx = browser.new_context(user_agent=UA, locale="zh-CN",
+                                              viewport={"width": 1280, "height": 860})
+                    ctx.add_cookies([x for x in _netscape(ck) if "douyin" in x["domain"]])
+                    page = ctx.new_page()
+                    page.on("response", on_response)
+                    page.goto(f"https://www.douyin.com/video/{video_id}",
+                              wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(6000)
+                finally:
+                    browser.close()
+    except config.BrowserBusyError:
+        raise ResolveError("服务器无头浏览器繁忙（有其他解析或检索任务正在执行），请稍后重试")
 
     if not found.get("url"):
         raise ResolveError(found.get("blocked")

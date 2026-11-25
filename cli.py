@@ -17,7 +17,8 @@ def _print(result: dict) -> list[dict]:
             print("   （无达标结果）")
         for v in g["videos"]:
             flat.append(v)
-            print(f" [{len(flat):>2}] {v.get('score','-'):>2}分 {v['platform']:<8} {v['title'][:50]}")
+            sc = "降级" if v.get("rank_fallback") or v.get("score") is None else f"{v['score']:>2}分"
+            print(f" [{len(flat):>2}] {sc} {v['platform']:<8} {v['title'][:50]}")
             print(f"      {v['url']}")
             if v.get("reference"):
                 print(f"      参考：{v['reference']}")

@@ -153,7 +153,7 @@
       <div>
         <textarea id="brief" placeholder="（可选）补充简报：商业目标、目标人群、想要的调性、竞品……"></textarea>
         <div style="margin:10px 0 4px"><span class="note">检索渠道（<span id="srccount">0</span> 个）　</span>
-          <button class="linkbtn" id="srcall">全选</button> · <button class="linkbtn" id="srcnone">全不选</button></div>
+          <button class="linkbtn" id="srcall">全选</button> · <button class="linkbtn" id="srcdef">恢复默认</button> · <button class="linkbtn" id="srcnone">全不选</button></div>
         <div id="sources"><span class="note">加载中…</span></div>
         <div class="sect">
           <span class="note">视频类型（不选则不限；选了会额外按“品类词 + 类型词”定向检索，AI 也会给每条结果判断类型）</span>
@@ -289,13 +289,19 @@ let draft = (() => {
   return {};
 })();
 let draftTimer = null;
+let SOURCES_READY = false;
 function saveDraft() {
   clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
-    draft = {brief: $("#brief").value, sources: document.querySelector(".pf") ? checkedSources() : draft.sources,
-             filters: document.querySelector("#ftypes .tchip") ? formFilters() : draft.filters,
-             min_score: $("#minscore").value, depth: $("#depth").value, target_count: $("#tcount").value,
-             dlmode: $("#dlmode").value, dltop: $("#dltop").value};
+    const next = {brief: $("#brief").value,
+                  sources: document.querySelector(".pf") ? checkedSources() : draft.sources,
+                  filters: document.querySelector("#ftypes .tchip") ? formFilters() : draft.filters,
+                  min_score: $("#minscore").value, depth: $("#depth").value, target_count: $("#tcount").value,
+                  dlmode: $("#dlmode").value, dltop: $("#dltop").value};
+    // 只有服务端返回了带 default 字段的新版 /api/sources 后才写 sources_v: 2，避免缓存旧列表导致旧草稿迁移失效
+    if (SOURCES_READY) next.sources_v = 2;
+    else if (draft.sources_v) next.sources_v = draft.sources_v;
+    draft = next;
     try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draft)); } catch (e) {}
   }, 300);
 }
@@ -350,17 +356,41 @@ const checkedSources = () => [...document.querySelectorAll(".pf:checked")].map(c
 
 function loadSources() { return swrJSON("/api/sources", renderSources); }
 function renderSources(list) {
+  const hasMeta = list.some(s => "default" in s);
+  SOURCES_READY = hasMeta;
+  const defaultSet = new Set(list.filter(s => s.default !== false).map(s => s.key));
+  let initialSet = null;
+  if (Array.isArray(draft.sources)) {
+    if (draft.sources_v === 2 || !hasMeta) {
+      initialSet = new Set(draft.sources);
+    } else {
+      // 旧草稿剔除式迁移：只剔除此前后端静默丢弃的非默认渠道（gads / 无 Token 的 meta_ads），保留用户原有取消勾选偏好
+      const migrated = draft.sources.filter(k => defaultSet.has(k));
+      initialSet = migrated.length ? new Set(migrated) : defaultSet;
+    }
+  } else {
+    initialSet = defaultSet;
+  }
   const groups = {};
   list.forEach(s => (groups[s.group] = groups[s.group] || []).push(s));
   $("#sources").innerHTML = Object.entries(groups).map(([g, items]) =>
-    `<div class="srcgrp"><b>${esc(g)}</b>${items.map(s =>
-      `<label><input type="checkbox" class="pf" value="${esc(s.key)}" ${!draft.sources || draft.sources.includes(s.key) ? "checked" : ""}> ${esc(s.name)}</label>`).join("")}</div>`).join("");
+    `<div class="srcgrp"><b>${esc(g)}</b>${items.map(s => {
+      const slow = s.slow || s.default === false;
+      const tip = slow ? ' title="需额外出口且单次耗时较长，默认不勾选"' : "";
+      const tag = slow ? ' <small style="color:var(--muted)">(慢)</small>' : "";
+      return `<label${tip}><input type="checkbox" class="pf" value="${esc(s.key)}" ${initialSet.has(s.key) ? "checked" : ""}> ${esc(s.name)}${tag}</label>`;
+    }).join("")}</div>`).join("");
   SOURCES = list;
   document.querySelectorAll(".pf").forEach(c => c.onchange = updSrcCount);
   updSrcCount();
 }
 function updSrcCount() { $("#srccount").textContent = checkedSources().length; updEstimate(); }
 $("#srcall").onclick = () => { document.querySelectorAll(".pf").forEach(c => c.checked = true); updSrcCount(); saveDraft(); };
+$("#srcdef").onclick = () => {
+  const def = new Set(SOURCES.filter(s => s.default !== false).map(s => s.key));
+  document.querySelectorAll(".pf").forEach(c => c.checked = def.has(c.value));
+  updSrcCount(); saveDraft();
+};
 $("#srcnone").onclick = () => { document.querySelectorAll(".pf").forEach(c => c.checked = false); updSrcCount(); saveDraft(); };
 
 // 按深度、渠道、维度数估算检索次数和耗时（粗略，实际受平台响应和 AI 速度影响）
@@ -369,13 +399,18 @@ const DEPTH = {quick: {q: 1, per: 6, cand: 40}, standard: {q: 2, per: 8, cand: 9
 function updEstimate() {
   if (!SOURCES.length) return;
   const d = DEPTH[$("#depth").value] || DEPTH.standard, picked = new Set(checkedSources());
-  const langs = SOURCES.filter(s => picked.has(s.key)).reduce((n, s) => n + (s.languages || ["zh"]).length, 0);
+  const chosen = SOURCES.filter(s => picked.has(s.key));
+  const langs = chosen.reduce((n, s) => n + (s.languages || ["zh"]).length, 0);
   const f = document.querySelector("#ftypes .tchip") ? formFilters() : {};
   const dims = 5 + ((f.types || []).length || (f.keywords || []).length ? 1 : 0);
   const searches = dims * d.q * langs, perDim = Math.ceil((+$("#tcount").value || 50) / dims);
   const rank = dims * Math.ceil(Math.min(250, Math.max(d.cand, perDim * 3)) / 25);
-  const sec = 30 + searches * 0.6 + rank * 3;
-  $("#est").textContent = langs ? `预计约 ${searches} 次检索 · ${sec < 90 ? "1~2" : sec < 200 ? "2~4" : sec < 400 ? "4~7" : "7~12"} 分钟` : "";
+  const slowPicked = chosen.filter(s => s.slow || s.default === false);
+  const slowSet = new Set(slowPicked.map(s => s.key));
+  const slowExtra = (slowSet.has("meta_ads") ? 200 : 0) + (slowSet.has("gads") ? 45 : 0);
+  const sec = 30 + searches * 0.6 + rank * 3 + slowExtra;
+  const slowNote = slowPicked.length ? " · 含慢速广告库渠道，耗时明显增加" : "";
+  $("#est").textContent = langs ? `预计约 ${searches} 次检索 · ${sec < 90 ? "1~2" : sec < 200 ? "2~4" : sec < 400 ? "4~7" : "7~12"} 分钟${slowNote}` : "";
 }
 
 function loadHistory() { return swrJSON("/api/runs", renderHistory); }
@@ -601,11 +636,12 @@ function render(res) {
       const local = d && d.ok ? `/runs/${res.run_id}/${encodeURI(d.file)}` : "";
       const pa = playAttrs(v.url, v.title, v.platform, local);
       const text = [v.title, v.channel, v.reference, v.description].join(" ").toLowerCase();
-      h += `<div class="v" data-vt="${esc(v.vtype || "none")}" data-pf="${esc(v.platform)}" data-score="${+v.score || 0}"
+      const isFb = !!(v.rank_fallback || v.score == null);
+      h += `<div class="v" data-vt="${esc(v.vtype || "none")}" data-pf="${esc(v.platform)}" data-score="${isFb ? -1 : (+v.score || 0)}"
           data-ad="${v.is_ad ? 1 : 0}" data-text="${esc(text)}"><a class="thumb" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${pa}>
           <img src="${esc(thumbUrl(v.thumbnail, 480))}" loading="lazy" decoding="async" alt=""><span class="play">▶</span>
           <span class="badge">${esc(v.platform)} · ${fmtDur(v.duration)}</span>
-          <span class="badge score">${esc(v.score)}分</span>${v.vtype ? `<span class="badge ty">${esc(typeName(v.vtype))}</span>` : ""}</a>
+          <span class="badge score">${isFb ? "未评分(降级)" : `${esc(v.score)}分`}</span>${v.vtype ? `<span class="badge ty">${esc(typeName(v.vtype))}</span>` : ""}</a>
         <div class="vb"><a class="vt" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${pa}>${esc(v.title)}</a>
           <div class="meta">${esc(v.channel)} · 播放 ${fmtViews(v.views)}${v.published ? " · " + esc(v.published) : ""}</div>
           ${v.reference ? `<div class="ref">${esc(v.reference)}</div>` : ""}
@@ -695,7 +731,7 @@ function applyResultFilter() {
     const cards = card.querySelectorAll(".v");
     cards.forEach(el => {
       const d = el.dataset, t = d.text;
-      const ok = (!ft.size || ft.has(d.vt)) && (!fp.size || fp.has(d.pf)) && +d.score >= min && (!ad || d.ad === "1")
+      const ok = (!ft.size || ft.has(d.vt)) && (!fp.size || fp.has(d.pf)) && (min === 0 || +d.score >= min) && (!ad || d.ad === "1")
         && q.every(w => t.includes(w)) && !ex.some(w => t.includes(w));
       el.classList.toggle("off", !ok);
       if (!ok) el.querySelector(".sel").checked = false;

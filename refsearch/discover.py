@@ -61,7 +61,8 @@ REGION_ALIASES = {
 
 TK_CACHE_TTL = 1800  # TikTok 关键词结果缓存 30 分钟，避免反复触发限流
 TK_BLOCK_TTL = 900   # 某出口被判限流后，15 分钟内不再优先尝试
-_TK_LOCK = threading.Lock()      # 一台机器内存有限，浏览器搜索串行执行
+_TK_LOCK = config.BROWSER_SEM      # 与 resolve / meta_ads 共用全进程无头浏览器并发槽位
+_TK_WAIT_TIMEOUT = 180
 _TK_CACHE: dict[tuple, tuple] = {}
 _TK_BLOCKED: dict[str | None, float] = {}
 
@@ -210,39 +211,42 @@ def _tk_browser_search(query: str, limit: int, region: str | None) -> list[dict]
                 if (it := _tk_item(x["item"])):
                     items.setdefault(it["id"], it)
 
-    with _TK_LOCK, sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True, executable_path=_chrome_path(),
-            proxy={"server": proxy} if proxy else None,
-            args=["--disable-blink-features=AutomationControlled",
-                  "--no-sandbox", "--disable-dev-shm-usage"])
-        try:
-            ctx = browser.new_context(
-                user_agent=UA, locale="en-US", viewport={"width": 1440, "height": 900},
-                timezone_id=REGION_TZ.get(region or "", "UTC"))
-            ctx.add_init_script(
-                "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
-            page = ctx.new_page()
-            page.on("response", on_response)
-            page.goto(f"https://www.tiktok.com/search?q={query}",
-                      wait_until="domcontentloaded", timeout=90000)
-            page.wait_for_timeout(8000)
-            # 滚动触发翻页；结果够了就停
-            for _ in range(10):
-                if len(items) >= limit:
-                    break
-                page.mouse.move(700, 500)
-                page.mouse.wheel(0, 2500)
-                page.wait_for_timeout(1100)
-                page.keyboard.press("End")
-                page.wait_for_timeout(1100)
-                page.evaluate(
-                    "() => { window.scrollTo(0,1e9);"
-                    " [...document.querySelectorAll('*')].forEach(e => {"
-                    "   if (e.scrollHeight > e.clientHeight + 100) e.scrollTop = e.scrollHeight; }); }")
-                page.wait_for_timeout(1100)
-        finally:
-            browser.close()
+    try:
+        with config.browser_slot(timeout=_TK_WAIT_TIMEOUT), sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True, executable_path=_chrome_path(),
+                proxy={"server": proxy} if proxy else None,
+                args=["--disable-blink-features=AutomationControlled",
+                      "--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                ctx = browser.new_context(
+                    user_agent=UA, locale="en-US", viewport={"width": 1440, "height": 900},
+                    timezone_id=REGION_TZ.get(region or "", "UTC"))
+                ctx.add_init_script(
+                    "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+                page = ctx.new_page()
+                page.on("response", on_response)
+                page.goto(f"https://www.tiktok.com/search?q={query}",
+                          wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_timeout(8000)
+                # 滚动触发翻页；结果够了就停
+                for _ in range(10):
+                    if len(items) >= limit:
+                        break
+                    page.mouse.move(700, 500)
+                    page.mouse.wheel(0, 2500)
+                    page.wait_for_timeout(1100)
+                    page.keyboard.press("End")
+                    page.wait_for_timeout(1100)
+                    page.evaluate(
+                        "() => { window.scrollTo(0,1e9);"
+                        " [...document.querySelectorAll('*')].forEach(e => {"
+                        "   if (e.scrollHeight > e.clientHeight + 100) e.scrollTop = e.scrollHeight; }); }")
+                    page.wait_for_timeout(1100)
+            finally:
+                browser.close()
+    except config.BrowserBusyError:
+        raise DiscoverError("服务器无头浏览器繁忙（有其他解析或检索任务正在执行），请稍后重试")
 
     return list(items.values())
 
