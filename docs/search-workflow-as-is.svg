@@ -1,0 +1,211 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1312" viewBox="0 0 1600 1312" role="img" aria-labelledby="title desc">
+<title id="title">D1 参考视频搜索推荐与下游复刻的现状流程</title>
+<desc id="desc">以提交 1c9f823 为基准。主流程按 01 至 09 阅读，10 至 14 为可选的素材、分析和生成任务。每个节点列出文件、函数、输入和输出。</desc>
+<defs><marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L9 5 L0 10" fill="none" stroke="#527177" stroke-width="2"/></marker>
+<style>
+text {font-family:"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif;fill:#173840}
+.title {font-size:37px;font-weight:700}.sub {font-size:18px;fill:#425e66}.heading {font-size:23px;font-weight:650}
+.meta {font-size:15px;fill:#36565b}.file {font:12px Menlo,Consolas,monospace;fill:#435966}.io {font-size:16px}
+.key {font-size:14px;font-weight:650;fill:#47616a}.tag {font:bold 17px Menlo,monospace}
+.wire {fill:none;stroke:#527177;stroke-width:2.2;marker-end:url(#arr);stroke-linejoin:round}
+</style></defs>
+<rect width="1600" height="1312" fill="#f6f8f7"/>
+<rect y="795" width="1600" height="517" fill="#edf3f2"/>
+<text x="46" y="58" class="title" >参考视频从搜索到复刻</text>
+<text x="47" y="97" class="sub" >D1 搜索推荐现状流程　·　代码版本 1c9f823</text>
+<text x="1080" y="61" class="meta" >01–09　生成参考片清单</text>
+<text x="1080" y="90" class="meta" >10–14　按需下载、分析或生成</text>
+<path class="wire"  d="M520 215 H560"/>
+<path class="wire"  d="M1037 215 H1077"/>
+<path class="wire"  d="M1317 302 V343"/>
+<path class="wire"  d="M1080 433 H1040"/>
+<path class="wire"  d="M563 433 H523"/>
+<path class="wire"  d="M283 520 V561"/>
+<path class="wire"  d="M520 651 H560"/>
+<path class="wire"  d="M1037 651 H1077"/>
+<path class="wire" stroke-dasharray="6 5" d="M800 738 V770 H283 V853"/>
+<path class="wire" stroke-dasharray="6 5" d="M1317 738 V853"/>
+<path class="wire" stroke-dasharray="6 5" d="M520 943 H560"/>
+<path class="wire" stroke-dasharray="6 5" d="M800 1030 V1089"/>
+<path class="wire" stroke-dasharray="6 5" d="M720 1030 V1056 H283 V1089"/>
+<path class="wire" stroke-dasharray="6 5" d="M520 1179 H560"/>
+<text x="46" y="828" class="heading" >素材与复刻</text>
+<text x="563" y="828" class="sub" >本地视频分析</text>
+<text x="1080" y="828" class="sub" >边缘端取片与回传</text>
+<g id="node-01"><rect x="46" y="128" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="61" y="144" width="38" height="28" rx="6" fill="#dceeea"/>
+<text x="80" y="164" class="tag" text-anchor="middle" style="fill:#11635d">01</text>
+<text x="112" y="166" class="heading" >接受产品图或文字查询</text>
+<text x="63" y="195" class="file" >api_v1.py · create_search / create_search_upload</text>
+<text x="63" y="215" class="file" >server.py · search     cli.py · main</text>
+<path d="M63 226 h440" stroke="#dce4e5"/>
+<text x="63" y="253" class="key" >输入</text>
+<text x="109" y="253" class="io" >产品图或品牌／产品名、简报、选项</text>
+<text x="63" y="279" class="key" >输出</text>
+<text x="109" y="279" class="io" >搜索任务参数，传入 run_search</text>
+</g>
+<g id="node-02"><rect x="563" y="128" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="578" y="144" width="38" height="28" rx="6" fill="#ebe5fa"/>
+<text x="597" y="164" class="tag" text-anchor="middle" style="fill:#60459c">02</text>
+<text x="629" y="166" class="heading" >识别对象并生成检索词</text>
+<text x="1019" y="164" class="tag" text-anchor="end" style="fill:#60459c">LLM</text>
+<text x="580" y="195" class="file" >refsearch/analyze.py</text>
+<text x="580" y="215" class="file" >analyze_product / analyze_text → chat_json</text>
+<path d="M580 226 h440" stroke="#dce4e5"/>
+<text x="580" y="253" class="key" >输入</text>
+<text x="626" y="253" class="io" >图或文字、query_type、简报、检索偏好</text>
+<text x="580" y="279" class="key" >输出</text>
+<text x="626" y="279" class="io" >product、维度、学习目标、中英文词</text>
+</g>
+<g id="node-03"><rect x="1080" y="128" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="1095" y="144" width="38" height="28" rx="6" fill="#dceeea"/>
+<text x="1114" y="164" class="tag" text-anchor="middle" style="fill:#11635d">03</text>
+<text x="1146" y="166" class="heading" >把检索词分派给渠道</text>
+<text x="1097" y="195" class="file" >refsearch/filters.py · type_dimension</text>
+<text x="1097" y="215" class="file" >refsearch/pipeline.py · _plan_tasks</text>
+<path d="M1097 226 h440" stroke="#dce4e5"/>
+<text x="1097" y="253" class="key" >输入</text>
+<text x="1143" y="253" class="io" >维度词、所选类型及附加词、渠道语言</text>
+<text x="1097" y="279" class="key" >输出</text>
+<text x="1143" y="279" class="io" >任务列表（维度、渠道、单个搜索词）</text>
+</g>
+<g id="node-04"><rect x="1080" y="346" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="1095" y="362" width="38" height="28" rx="6" fill="#dceeea"/>
+<text x="1114" y="382" class="tag" text-anchor="middle" style="fill:#11635d">04</text>
+<text x="1146" y="384" class="heading" >从渠道取回候选</text>
+<text x="1097" y="413" class="file" >refsearch/pipeline.py · run_search.do</text>
+<text x="1097" y="433" class="file" >refsearch/searchers.py · SEARCHERS / _video</text>
+<path d="M1097 444 h440" stroke="#dce4e5"/>
+<text x="1097" y="471" class="key" >输入</text>
+<text x="1143" y="471" class="io" >任务列表、每词条数 per_query</text>
+<text x="1097" y="497" class="key" >输出</text>
+<text x="1143" y="497" class="io" >原始候选及其来源、命中词、维度</text>
+</g>
+<g id="node-05"><rect x="563" y="346" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="578" y="362" width="38" height="28" rx="6" fill="#dceeea"/>
+<text x="597" y="382" class="tag" text-anchor="middle" style="fill:#11635d">05</text>
+<text x="629" y="384" class="heading" >硬筛、维度内去重与截取</text>
+<text x="580" y="413" class="file" >refsearch/searchers.py · canonical</text>
+<text x="580" y="433" class="file" >filters.py · pre_filter  /  pipeline.py · _balanced</text>
+<path d="M580 444 h440" stroke="#dce4e5"/>
+<text x="580" y="471" class="key" >输入</text>
+<text x="626" y="471" class="io" >原始候选、时长范围、必含词、排除词</text>
+<text x="580" y="497" class="key" >输出</text>
+<text x="626" y="497" class="io" >按 URL 去重、按平台轮取的待评分候选</text>
+</g>
+<g id="node-06"><rect x="46" y="346" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="61" y="362" width="38" height="28" rx="6" fill="#ebe5fa"/>
+<text x="80" y="382" class="tag" text-anchor="middle" style="fill:#60459c">06</text>
+<text x="112" y="384" class="heading" >在各维度内批量打分</text>
+<text x="502" y="382" class="tag" text-anchor="end" style="fill:#60459c">LLM</text>
+<text x="63" y="413" class="file" >refsearch/rank.py · rank_dimension / _rank_batch</text>
+<text x="63" y="433" class="file" >refsearch/llm.py · chat_json</text>
+<path d="M63 444 h440" stroke="#dce4e5"/>
+<text x="63" y="471" class="key" >输入</text>
+<text x="109" y="471" class="io" >画像、学习目标、类型偏好、每批最多 25 条元数据</text>
+<text x="63" y="497" class="key" >输出</text>
+<text x="109" y="497" class="io" >分数、广告判断、类型、参考点、理由或降级标记</text>
+</g>
+<g id="node-07"><rect x="46" y="564" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="61" y="580" width="38" height="28" rx="6" fill="#dceeea"/>
+<text x="80" y="600" class="tag" text-anchor="middle" style="fill:#11635d">07</text>
+<text x="112" y="602" class="heading" >确定唯一归属与最终名额</text>
+<text x="63" y="631" class="file" >refsearch/pipeline.py · run_search / allocate / _balanced</text>
+<text x="63" y="651" class="file" >refsearch/filters.py · post_filter</text>
+<path d="M63 662 h440" stroke="#dce4e5"/>
+<text x="63" y="689" class="key" >输入</text>
+<text x="109" y="689" class="io" >各维度评分、类型与广告条件、最低分和名额</text>
+<text x="63" y="715" class="key" >输出</text>
+<text x="109" y="715" class="io" >每条 URL 归入一个维度，产出 groups[].videos</text>
+</g>
+<g id="node-08"><rect x="563" y="564" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="578" y="580" width="38" height="28" rx="6" fill="#dceeea"/>
+<text x="597" y="600" class="tag" text-anchor="middle" style="fill:#11635d">08</text>
+<text x="629" y="602" class="heading" >保存本次检索</text>
+<text x="580" y="631" class="file" >refsearch/pipeline.py · save</text>
+<text x="580" y="651" class="file" >refsearch/report.py · write_markdown</text>
+<path d="M580 662 h440" stroke="#dce4e5"/>
+<text x="580" y="689" class="key" >输入</text>
+<text x="626" y="689" class="io" >最终分组、画像、平台入口、统计和错误</text>
+<text x="580" y="715" class="key" >输出</text>
+<text x="626" y="715" class="io" >runs/&lt;run_id&gt;/result.json 与 report.md</text>
+</g>
+<g id="node-09"><rect x="1080" y="564" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="1095" y="580" width="38" height="28" rx="6" fill="#dceeea"/>
+<text x="1114" y="600" class="tag" text-anchor="middle" style="fill:#11635d">09</text>
+<text x="1146" y="602" class="heading" >交付搜索结果</text>
+<text x="1097" y="631" class="file" >web/index.html · render</text>
+<text x="1097" y="651" class="file" >api_v1.py · get_run / run_out</text>
+<path d="M1097 662 h440" stroke="#dce4e5"/>
+<text x="1097" y="689" class="key" >输入</text>
+<text x="1143" y="689" class="io" >本次 run 及已有下载记录</text>
+<text x="1097" y="715" class="key" >输出</text>
+<text x="1143" y="715" class="io" >网页卡片、报告、API dimensions[].videos[]</text>
+</g>
+<g id="node-10"><rect x="46" y="856" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="61" y="872" width="38" height="28" rx="6" fill="#e2ebf2"/>
+<text x="80" y="892" class="tag" text-anchor="middle" style="fill:#345d79">10</text>
+<text x="112" y="894" class="heading" >在服务端取得源片</text>
+<text x="63" y="923" class="file" >refsearch/pipeline.py · download_into</text>
+<text x="63" y="943" class="file" >api_v1.py · create_download</text>
+<path d="M63 954 h440" stroke="#dce4e5"/>
+<text x="63" y="981" class="key" >输入</text>
+<text x="109" y="981" class="io" >自动 top/all 或另行选取的结果 URL（本地模式）</text>
+<text x="63" y="1007" class="key" >输出</text>
+<text x="109" y="1007" class="io" >成功下载记录与 runs/&lt;run_id&gt;/videos/ 文件</text>
+</g>
+<g id="node-11"><rect x="563" y="856" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="578" y="872" width="38" height="28" rx="6" fill="#ebe5fa"/>
+<text x="597" y="892" class="tag" text-anchor="middle" style="fill:#60459c">11</text>
+<text x="629" y="894" class="heading" >按视频窗口分析画面</text>
+<text x="1019" y="892" class="tag" text-anchor="end" style="fill:#60459c">LLM</text>
+<text x="580" y="923" class="file" >refsearch/video_work.py · downloaded_video / analyze_video</text>
+<text x="580" y="943" class="file" >refsearch/video_motion/adaptive.py · inspect</text>
+<path d="M580 954 h440" stroke="#dce4e5"/>
+<text x="580" y="981" class="key" >输入</text>
+<text x="626" y="981" class="io" >另行提交 run_id、原 URL，读取成功下载的文件</text>
+<text x="580" y="1007" class="key" >输出</text>
+<text x="626" y="1007" class="io" >analysis_id、带时间与证据帧的事件、变化帧对</text>
+</g>
+<g id="node-12"><rect x="1080" y="856" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="1095" y="872" width="38" height="28" rx="6" fill="#e2ebf2"/>
+<text x="1114" y="892" class="tag" text-anchor="middle" style="fill:#345d79">12</text>
+<text x="1146" y="894" class="heading" >在边缘端取得素材与笔记</text>
+<text x="1097" y="923" class="file" >tools/edge_fetch.py · main / process</text>
+<text x="1097" y="943" class="file" >api_v1.py · post_edge_notes</text>
+<path d="M1097 954 h440" stroke="#dce4e5"/>
+<text x="1097" y="981" class="key" >输入</text>
+<text x="1143" y="981" class="io" >边缘端取片时的 run_id 和作品 URL</text>
+<text x="1097" y="1007" class="key" >输出</text>
+<text x="1143" y="1007" class="io" >本地文件、路径、哈希、媒体与镜头统计、摘要</text>
+</g>
+<g id="node-13"><rect x="46" y="1092" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="61" y="1108" width="38" height="28" rx="6" fill="#ebe5fa"/>
+<text x="80" y="1128" class="tag" text-anchor="middle" style="fill:#60459c">13</text>
+<text x="112" y="1130" class="heading" >按需细看相邻帧变化</text>
+<text x="502" y="1128" class="tag" text-anchor="end" style="fill:#60459c">LLM</text>
+<text x="63" y="1159" class="file" >api_v1.py · refine_video_transitions</text>
+<text x="63" y="1179" class="file" >refsearch/video_motion/transitions.py · refine</text>
+<path d="M63 1190 h440" stroke="#dce4e5"/>
+<text x="63" y="1217" class="key" >输入</text>
+<text x="109" y="1217" class="io" >analysis_id、window_id、窗口内的变化帧对</text>
+<text x="63" y="1243" class="key" >输出</text>
+<text x="109" y="1243" class="io" >带证据的变化事件与可选择的事件 ID</text>
+</g>
+<g id="node-14"><rect x="563" y="1092" width="474" height="174" rx="12" fill="#fff" stroke="#bdcecf"/>
+<rect x="578" y="1108" width="38" height="28" rx="6" fill="#e2ebf2"/>
+<text x="597" y="1128" class="tag" text-anchor="middle" style="fill:#345d79">14</text>
+<text x="629" y="1130" class="heading" >按所选事件生成视频</text>
+<text x="580" y="1159" class="file" >refsearch/video_generation.py</text>
+<text x="580" y="1179" class="file" >make_prompt → submit → refresh</text>
+<path d="M580 1190 h440" stroke="#dce4e5"/>
+<text x="580" y="1217" class="key" >输入</text>
+<text x="626" y="1217" class="io" >同一段 12 秒内的合格 event_ids、生成通道</text>
+<text x="580" y="1243" class="key" >输出</text>
+<text x="626" y="1243" class="io" >纯文本生成请求、任务回执、成功后的结果链接</text>
+</g>
+<text x="1081" y="1140" class="heading" >调用边界</text>
+<text x="1081" y="1178" class="meta" >紫色 LLM 节点会请求语言或多模态模型。</text>
+<text x="1081" y="1208" class="meta" >虚线表示需要选择下载、分析或生成操作。</text>
+<text x="1081" y="1238" class="meta" >生成节点用代码拼接提示词，再提交视频生成任务。</text>
+</svg>

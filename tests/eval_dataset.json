@@ -1,6 +1,6 @@
 {
-  "version": "1.0",
-  "description": "D1 搜索质量评测基准集：覆盖国内/欧美/日韩市场的品牌与产品文字检索，并预留图片检索槽位供 Phase 1 基线与 Phase 2 地区语言定制化 A/B 对比使用。",
+  "version": "1.2",
+  "description": "D1 搜索质量评测基准集：覆盖国内/欧美/日韩市场的品牌与产品文字检索及固定真实商品图检索，供离线回溯、人工盲评、推荐理由核验与 A/B 对比使用。",
   "cases": [
     {
       "id": "cn_beverage_brand",
@@ -77,18 +77,26 @@
     {
       "id": "cn_img_beverage",
       "mode": "image",
-      "optional": true,
+      "optional": false,
       "image": "tests/eval_images/sample_beverage.jpg",
-      "brief": "30秒TVC，年轻白领，零糖清爽",
+      "image_sha256": "ee2f42924c81e0531dcb7beb4fbae11fc77e7e035a8a1bd5efc443218bc6ad23",
+      "product_desc": "元气森林白桃味苏打气泡水 480mL 透明瓶装（0糖｜0脂｜0卡）",
+      "image_source": "复用仓库内 Phase 2A 在线验证运行产物 runs/20261125-175551/product.jpg",
+      "usage_permission": "仅限内部研发搜索评测输入使用；画面含第三方商品包装与商标，不得用于公开数据集分发或商业宣传",
+      "brief": "30秒TVC，年轻白领，零糖白桃苏打气泡水，清爽解腻",
       "target_market": "CN",
       "target_languages": ["zh"]
     },
     {
       "id": "us_img_skincare",
       "mode": "image",
-      "optional": true,
+      "optional": false,
       "image": "tests/eval_images/sample_skincare.jpg",
-      "brief": "Premium skincare brand commercial",
+      "image_sha256": "9564f78597f3291de21d9899b50994352a0ce74162634f9b6d025a777cb7c104",
+      "product_desc": "Skeyndor Natural Defence Age Defence SPF30 CC Cream（管装抗老防晒修颜护肤霜，色号 01）",
+      "image_source": "Wikimedia Commons File:CC_cream.jpg (https://commons.wikimedia.org/wiki/File:CC_cream.jpg)",
+      "usage_permission": "图片版权为 CC0 1.0 Universal 公有领域奉献（无需署名）；包装含第三方商标标识，仅作内部评测输入使用",
+      "brief": "Anti-aging SPF30 skincare and colour-correcting face cream commercial",
       "target_market": "US",
       "target_languages": ["en"]
     }
