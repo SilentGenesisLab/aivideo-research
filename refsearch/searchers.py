@@ -690,14 +690,14 @@ class _Bili:
         return self.session.get(f"https://api.bilibili.com{path}", params=params, timeout=15).json()
 
     def _try(self, query: str) -> list | None:
-        """依次尝试两个搜索接口；被风控（返回 v_voucher）时返回 None。"""
+        """依次尝试两个搜索接口；被风控（返回 v_voucher）或凭证失效时重建会话后重试。"""
         r = self._get("/x/web-interface/wbi/search/type",
                       {"search_type": "video", "keyword": query, "page": 1})
         data = r.get("data") or {}
         if r.get("code") == 0 and "result" in data:
             return data["result"] or []
-        if r.get("code") not in (0, None):  # 签名/cookie 失效之类，重建会话
-            self._init()
+        # code!=0 或 code==0 但无 result（命中 v_voucher 风控）均需重建会话刷新 buvid3 / bili_ticket
+        self._init()
         time.sleep(1)
         r = self._get("/x/web-interface/wbi/search/all/v2", {"keyword": query})
         data = r.get("data") or {}
@@ -706,14 +706,15 @@ class _Bili:
                 if blk.get("result_type") == "video":
                     return blk.get("data") or []
             return []
+        self.session = None
         return None
 
     def search(self, query: str, limit: int) -> list[dict]:
         with self.lock:
-            if not self.session or time.time() - self.created > 1800:
-                self._init()
             items = None
             for attempt in range(2):
+                if not self.session or time.time() - self.created > 1800:
+                    self._init()
                 items = self._try(query)
                 if items is not None:
                     break

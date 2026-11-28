@@ -33,7 +33,7 @@ def write_markdown(result: dict, path: Path) -> None:
           f"- 调性：{p.get('tone','')}",
           f"- 竞品：{'、'.join(p.get('competitors', []))}", ""]
     L += ["## 参考视频（按维度）", "",
-          "> 参考点由 AI 根据标题与元数据推断，请点开原片核实后再写入拆解表。", ""]
+          "> **内部灰度 · 候选池提示**：当前结果仅基于标题与简介等文本元数据筛选（未解析视频画面与音轨），可能存在标题货不对板或画面水印；拉片与复刻前**必须人工看片核实**。", ""]
     for g in result["groups"]:
         L += [f"### {g.get('name','')}", "", f"**参考什么**：{g.get('what_to_learn','')}", "",
               f"关键词：{' / '.join(g.get('queries_zh', []) + g.get('queries_en', []))}", ""]

@@ -327,11 +327,16 @@ def task_out(t: dict, base: str) -> dict:
 
 
 def run_out(r: dict, base: str, include_fallback: bool = False) -> dict:
-    dl = {d["url"]: d for d in r.get("downloads", [])}
     rid = r["run_id"]
+    run_dir = config.RUNS_DIR / rid
+    dl, dl_canon = {}, {}
+    for raw_d in r.get("downloads", []):
+        cd = pipeline.check_download(run_dir, raw_d)
+        dl[cd["url"]] = cd
+        dl_canon.setdefault(searchers.canonical(cd["url"]), cd)
 
     def video(v):
-        d = dl.get(v["url"])
+        d = dl.get(v["url"]) or dl_canon.get(searchers.canonical(v["url"]))
         fb = bool(v.get("rank_fallback"))
         return {**{k: v.get(k) for k in ("platform", "url", "title", "channel", "duration", "views",
                                           "thumbnail", "published", "is_ad", "reason")},
@@ -342,7 +347,7 @@ def run_out(r: dict, base: str, include_fallback: bool = False) -> dict:
                 "embed_url": player.embed_url(v["url"]),
                 "download": None if not d else {
                     "ok": d["ok"], "size_mb": d.get("size_mb", 0), "error": d.get("error"),
-                    "file_url": _file(base, rid, d["file"]) if d.get("file") else None}}
+                    "file_url": _file(base, rid, d["file"]) if d.get("ok") and d.get("file") else None}}
 
     dimensions = []
     for g in r["groups"]:
@@ -457,8 +462,6 @@ def _search_job(spec: dict) -> str:
                                   extra={"client": who, "external_id": ext_id}, query=query, query_type=qtype, **spec["opts"])
         if image and spec.get("cleanup"):
             image.unlink(missing_ok=True)
-        res["client"], res["external_id"] = who, ext_id
-        pipeline.save(res)
         return res
 
     return tasks.submit("search", spec["title"], work,

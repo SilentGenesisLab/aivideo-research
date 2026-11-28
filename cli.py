@@ -41,7 +41,7 @@ def main():
     s.add_argument("--per-query", type=int, default=8, help="每个关键词取多少条")
     s.add_argument("--max-duration", type=int, default=300, help="过滤超过该秒数的视频")
     s.add_argument("--top-per-dim", type=int, default=8)
-    s.add_argument("--min-score", type=int, default=5)
+    s.add_argument("--min-score", type=int, default=6)
     s.add_argument("--download", choices=["none", "top", "all"], default="none")
     s.add_argument("--top", type=int, default=5, help="--download top 时下载前 N 条")
     s.add_argument("--max-height", type=int, default=720)
