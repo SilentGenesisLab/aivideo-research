@@ -624,9 +624,9 @@ class TestPipelineResilienceAndTelemetry(unittest.TestCase):
         # Periodic 90-day retention pruning removes expired rows on write
         old_ts = time.time() - (stats.KEEP_DAYS + 5) * 86400
         with stats._conn() as c:
-            c.execute("INSERT INTO video_searches VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            c.execute(f"INSERT INTO video_searches ({stats._VS_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (old_ts, "2025-01-01", "old-run", "网页", "product", "old", "quick", 0, 1,
-                       1, 1, 1, 0, 0, 10, 10, 10, 30, "", ""))
+                       1, 1, 1, 0, 0, 10, 10, 10, 30, "", "", "done", ""))
             c.execute("INSERT INTO video_search_sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       ("old-run", old_ts, "2025-01-01", "bilibili", 1, 1, 0, 0, 0, 0, 1, 1, 1, 10, 10))
         stats._last_prune = 0.0

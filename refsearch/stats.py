@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
 from . import config, filters, tasks
+from .searchers import canonical
 
 DB = config.RUNS_DIR / "_stats.sqlite3"
 KEEP_DAYS = 90
@@ -54,19 +55,46 @@ def init():
             raw_count INTEGER, eligible_count INTEGER, kept_count INTEGER,
             error_count INTEGER, rank_fallback INTEGER,
             analyze_ms INTEGER, search_ms INTEGER, rank_ms INTEGER, total_ms INTEGER,
-            region TEXT, languages TEXT)""")
+            region TEXT, languages TEXT, status TEXT, error TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS video_search_sources (
             run_id TEXT, ts REAL, day TEXT, source TEXT,
             tasks INTEGER, ok_tasks INTEGER, error_tasks INTEGER, zero_tasks INTEGER,
             skipped_tasks INTEGER, cache_hits INTEGER,
             raw_count INTEGER, kept_count INTEGER, unique_kept INTEGER,
             avg_ms INTEGER, max_ms INTEGER)""")
+        # Phase 2B 业务反馈闭环：原始行为事件流 + 按 (run_id, canonical_url) 严格去重的漏斗状态表
+        c.execute("""CREATE TABLE IF NOT EXISTS feedback_events (
+            ts REAL, day TEXT, run_id TEXT, canonical_url TEXT,
+            platform TEXT, dim TEXT, event TEXT, play_mode TEXT,
+            dwell_ms INTEGER, played_ms INTEGER,
+            rating INTEGER, reason_tag TEXT, note TEXT, client TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS feedback_items (
+            run_id TEXT, canonical_url TEXT,
+            platform TEXT, dim TEXT, score REAL,
+            preview_count INTEGER DEFAULT 0,
+            total_dwell_ms INTEGER DEFAULT 0,
+            max_dwell_ms INTEGER DEFAULT 0,
+            played_samples INTEGER DEFAULT 0,
+            total_played_ms INTEGER DEFAULT 0,
+            max_played_ms INTEGER DEFAULT 0,
+            selected_state INTEGER DEFAULT 0,
+            ever_selected INTEGER DEFAULT 0,
+            download_req_count INTEGER DEFAULT 0,
+            download_ok INTEGER DEFAULT 0,
+            rating INTEGER DEFAULT 0,
+            reason_tag TEXT DEFAULT '',
+            note TEXT DEFAULT '',
+            client TEXT DEFAULT '',
+            first_ts REAL, updated_ts REAL,
+            PRIMARY KEY (run_id, canonical_url))""")
         # 老库补列
         for tbl, col in (("page_searches", "sites_dropped_filter INTEGER"),
                          ("page_searches", "sites_rate_limited INTEGER"),
                          ("page_search_sites", "raw_count INTEGER"),
                          ("video_searches", "region TEXT"),
                          ("video_searches", "languages TEXT"),
+                         ("video_searches", "status TEXT"),
+                         ("video_searches", "error TEXT"),
                          ("video_search_sources", "skipped_tasks INTEGER"),
                          ("video_search_sources", "cache_hits INTEGER"),
                          ("video_search_sources", "unique_kept INTEGER")):
@@ -78,10 +106,15 @@ def init():
         c.execute("CREATE INDEX IF NOT EXISTS idx_vs_ts ON video_searches(ts)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_vss_ts ON video_search_sources(ts)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_vss_run ON video_search_sources(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fbe_ts ON feedback_events(ts)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fbe_run ON feedback_events(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fbi_ts ON feedback_items(updated_ts)")
         c.execute("DELETE FROM page_searches WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM page_search_sites WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM video_searches WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM video_search_sources WHERE ts < ?", (cutoff,))
+        c.execute("DELETE FROM feedback_events WHERE ts < ?", (cutoff,))
+        c.execute("DELETE FROM feedback_items WHERE updated_ts < ?", (cutoff,))
         _inited_db = str(DB)
         _last_prune = time.time()
 
@@ -94,6 +127,7 @@ def _ensure_init():
 def log_request(client: str, method: str, route: str, path: str, status: int, ms: int, ip: str):
     now = time.time()
     try:
+        _ensure_init()
         with _lock, _conn() as c:
             c.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?)",
                       (now, time.strftime("%Y-%m-%d", time.localtime(now)), client, method, route,
@@ -117,6 +151,7 @@ def log_page_search(client: str, ip: str, query: str, by_site: list[dict], sites
     cls = Counter(b.get("error_class") for b in by_site)
     slow = max(by_site, key=lambda b: b.get("ms") or 0)
     try:
+        _ensure_init()
         with _lock, _conn() as c:
             c.execute("INSERT INTO page_searches VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (now, day, batch_id, client, query[:200], ip[:60],
@@ -135,6 +170,13 @@ def log_page_search(client: str, ip: str, query: str, by_site: list[dict], sites
                   b.get("raw_count")) for b in by_site])
     except sqlite3.Error:
         pass
+
+
+_VS_COLS = (
+    "ts, day, run_id, client, mode, query, depth, target_count, sources_count, "
+    "raw_count, eligible_count, kept_count, error_count, rank_fallback, "
+    "analyze_ms, search_ms, rank_ms, total_ms, region, languages, status, error"
+)
 
 
 def log_video_search(result: dict) -> None:
@@ -159,7 +201,7 @@ def log_video_search(result: dict) -> None:
         rows = by_source.values() if isinstance(by_source, dict) else by_source
         with _lock, _conn() as c:
             c.execute(
-                "INSERT INTO video_searches VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                f"INSERT INTO video_searches ({_VS_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (now, day, result.get("run_id", ""), result.get("client") or WEB, mode, query_label,
                  opts.get("depth") or "standard", opts.get("target_count") or 0,
                  len(result.get("sources") or []), st.get("raw") or 0, st.get("eligible") or 0,
@@ -168,7 +210,7 @@ def log_video_search(result: dict) -> None:
                  int(round((stage.get("search") or 0) * 1000)),
                  int(round((stage.get("rank") or 0) * 1000)),
                  int(round((st.get("seconds") or 0) * 1000)),
-                 region, languages),
+                 region, languages, "done", ""),
             )
             c.executemany(
                 "INSERT INTO video_search_sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -184,27 +226,70 @@ def log_video_search(result: dict) -> None:
                 cutoff = now - KEEP_DAYS * 86400
                 c.execute("DELETE FROM video_searches WHERE ts < ?", (cutoff,))
                 c.execute("DELETE FROM video_search_sources WHERE ts < ?", (cutoff,))
+                c.execute("DELETE FROM feedback_events WHERE ts < ?", (cutoff,))
+                c.execute("DELETE FROM feedback_items WHERE updated_ts < ?", (cutoff,))
                 _last_prune = now
     except Exception as e:
         print(f"[stats] log_video_search 写入失败：{e}", file=sys.stderr)
 
 
+def log_video_search_error(run_id: str, error: str, *, client: str = "", mode: str = "image",
+                           query: str = "", depth: str = "standard", target_count: int | None = None,
+                           sources_count: int = 0, raw_count: int = 0,
+                           analyze_ms: int = 0, search_ms: int = 0, rank_ms: int = 0,
+                           total_ms: int = 0, eval_run: bool = False) -> None:
+    """记录一次失败的 D1 参考视频检索；任何异常静默记日志，不影响原异常抛出。"""
+    global _vs_writes, _last_prune
+    try:
+        if eval_run:
+            return
+        _ensure_init()
+        now = time.time()
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        with _lock, _conn() as c:
+            c.execute(
+                f"INSERT INTO video_searches ({_VS_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (now, day, run_id, client or WEB, mode, (query or "")[:200],
+                 depth or "standard", target_count or 0, sources_count,
+                 raw_count, 0, 0, 1, 0,
+                 analyze_ms, search_ms, rank_ms, total_ms,
+                 "", "", "error", str(error)[:500]),
+            )
+            _vs_writes += 1
+            if _vs_writes % 50 == 0 or (now - _last_prune) > 86400:
+                cutoff = now - KEEP_DAYS * 86400
+                c.execute("DELETE FROM video_searches WHERE ts < ?", (cutoff,))
+                c.execute("DELETE FROM video_search_sources WHERE ts < ?", (cutoff,))
+                c.execute("DELETE FROM feedback_events WHERE ts < ?", (cutoff,))
+                c.execute("DELETE FROM feedback_items WHERE updated_ts < ?", (cutoff,))
+                _last_prune = now
+    except Exception as e:
+        print(f"[stats] log_video_search_error 写入失败：{e}", file=sys.stderr)
+
+
 def video_search_health(days: int = 7) -> dict:
-    """按渠道聚合近 N 天 D1 检索健康指标（报错率、零结果率、跳过数、缓存命中率、耗时、召回转化）。"""
+    """按渠道聚合近 N 天 D1 检索健康指标（成功率、失败日志、报错率、零结果率、缓存命中率、耗时、召回转化）。"""
     _ensure_init()
     since = time.time() - days * 86400
     with _conn() as c:
         summary = dict(c.execute("""
             SELECT COUNT(*) runs,
+                   COALESCE(SUM(CASE WHEN COALESCE(status, 'done') = 'done' THEN 1 ELSE 0 END), 0) ok_runs,
+                   COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) failed_runs,
                    COALESCE(SUM(raw_count), 0) raw_total,
                    COALESCE(SUM(kept_count), 0) kept_total,
                    COALESCE(SUM(rank_fallback), 0) fallback_total,
                    COALESCE(SUM(error_count), 0) errors_total,
-                   CAST(COALESCE(AVG(analyze_ms), 0) AS INT) avg_analyze_ms,
-                   CAST(COALESCE(AVG(search_ms), 0) AS INT) avg_search_ms,
-                   CAST(COALESCE(AVG(rank_ms), 0) AS INT) avg_rank_ms,
-                   CAST(COALESCE(AVG(total_ms), 0) AS INT) avg_total_ms
+                   CAST(COALESCE(AVG(CASE WHEN COALESCE(status, 'done') = 'done' THEN analyze_ms END), 0) AS INT) avg_analyze_ms,
+                   CAST(COALESCE(AVG(CASE WHEN COALESCE(status, 'done') = 'done' THEN search_ms END), 0) AS INT) avg_search_ms,
+                   CAST(COALESCE(AVG(CASE WHEN COALESCE(status, 'done') = 'done' THEN rank_ms END), 0) AS INT) avg_rank_ms,
+                   CAST(COALESCE(AVG(CASE WHEN COALESCE(status, 'done') = 'done' THEN total_ms END), 0) AS INT) avg_total_ms
             FROM video_searches WHERE ts >= ?""", (since,)).fetchone())
+        summary["success_rate"] = round(summary["ok_runs"] / summary["runs"], 4) if summary["runs"] else None
+        recent_errors = [dict(r) for r in c.execute("""
+            SELECT ts, run_id, client, mode, query, depth, total_ms, error
+            FROM video_searches WHERE ts >= ? AND status = 'error'
+            ORDER BY ts DESC LIMIT 20""", (since,))]
         rows = [dict(r) for r in c.execute("""
             SELECT source,
                    COUNT(DISTINCT run_id) runs,
@@ -221,6 +306,8 @@ def video_search_health(days: int = 7) -> dict:
                    MAX(max_ms) max_ms
             FROM video_search_sources WHERE ts >= ?
             GROUP BY source ORDER BY tasks DESC""", (since,))]
+    for r in recent_errors:
+        r["time"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.pop("ts")))
     for r in rows:
         executed = (r["ok_tasks"] or 0) + (r["error_tasks"] or 0)
         ok = r["ok_tasks"] or 0
@@ -231,10 +318,300 @@ def video_search_health(days: int = 7) -> dict:
         r["kept_rate"] = round((r["kept_count"] or 0) / raw, 4) if raw else 0.0
         r["avg_ms"] = r["avg_ms"] or 0
         r["max_ms"] = r["max_ms"] or 0
-    return {"days": days, "summary": summary, "by_source": rows}
+    return {
+        "days": days, "summary": summary, "by_source": rows,
+        "recent_errors": recent_errors, "feedback": feedback_summary(days),
+    }
+
+
+REASON_LABELS = {
+    "mismatch": "标题与画面不符",
+    "off_category": "品类/产品线错位",
+    "watermark_lowq": "水印引流/画质差",
+    "duplicate": "重复/同片搬运",
+    "other": "其他问题",
+}
+_PLAYABLE_VIDEO_MODES = frozenset({"local", "video", "relay"})
+_VALID_EVENTS = frozenset({"preview", "select", "unselect", "download_request", "download_ok", "auto_download", "rate"})
+
+
+def _resolve_run_videos(run_id: str) -> tuple[bool, dict[str, dict]] | None:
+    """校验 run_id 并返回 (is_eval, {canonical_url: meta})；非法路径或不存在时返回 None。"""
+    rid = (run_id or "").strip()
+    if not rid:
+        return None
+    p = (config.RUNS_DIR / rid / "result.json").resolve()
+    if not p.is_relative_to(config.RUNS_DIR.resolve()) or not p.is_file():
+        return None
+    try:
+        r = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if r.get("eval_run") or str(r.get("client") or "").strip():
+        return True, {}
+    vmap: dict[str, dict] = {}
+    for g in r.get("groups", []):
+        for v in g.get("videos", []):
+            cu = canonical(v.get("url") or "")
+            if cu and cu not in vmap:
+                vmap[cu] = {
+                    "platform": v.get("platform") or "",
+                    "dim": g.get("key") or "",
+                    "score": v.get("score"),
+                    "title": v.get("title") or "",
+                }
+    return False, vmap
+
+
+def _upsert_feedback_item(c: sqlite3.Connection, now: float, run_id: str, cu: str, meta: dict,
+                          event: str, dwell_ms: int | None, played_ms: int | None,
+                          rating: int | None, reason_tag: str, note: str, who: str) -> None:
+    c.execute(
+        """INSERT INTO feedback_items (run_id, canonical_url, platform, dim, score, client, first_ts, updated_ts)
+           VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(run_id, canonical_url) DO UPDATE SET
+             platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE feedback_items.platform END,
+             dim = CASE WHEN excluded.dim != '' THEN excluded.dim ELSE feedback_items.dim END,
+             score = COALESCE(excluded.score, feedback_items.score),
+             updated_ts = excluded.updated_ts""",
+        (run_id, cu, meta.get("platform", ""), meta.get("dim", ""), meta.get("score"), who, now, now),
+    )
+    if event == "preview":
+        dw = max(0, dw_raw) if (dw_raw := dwell_ms) is not None else 0
+        has_pl = played_ms is not None and played_ms >= 0
+        pl = max(0, played_ms) if has_pl else 0
+        c.execute(
+            """UPDATE feedback_items SET
+                 preview_count = preview_count + 1,
+                 total_dwell_ms = total_dwell_ms + ?,
+                 max_dwell_ms = MAX(max_dwell_ms, ?),
+                 played_samples = played_samples + ?,
+                 total_played_ms = total_played_ms + ?,
+                 max_played_ms = MAX(max_played_ms, ?)
+               WHERE run_id = ? AND canonical_url = ?""",
+            (dw, dw, 1 if has_pl else 0, pl, pl, run_id, cu),
+        )
+    elif event == "select":
+        c.execute("UPDATE feedback_items SET selected_state = 1, ever_selected = 1 WHERE run_id = ? AND canonical_url = ?",
+                  (run_id, cu))
+    elif event == "unselect":
+        # 尚未提交过手动下载时取消勾选归零净选片态，避免误勾又取消造成选片率虚高
+        c.execute("UPDATE feedback_items SET selected_state = CASE WHEN download_req_count > 0 THEN 1 ELSE 0 END "
+                  "WHERE run_id = ? AND canonical_url = ?", (run_id, cu))
+    elif event == "download_request":
+        c.execute("UPDATE feedback_items SET selected_state = 1, ever_selected = 1, "
+                  "download_req_count = download_req_count + 1 WHERE run_id = ? AND canonical_url = ?", (run_id, cu))
+    elif event == "download_ok":
+        c.execute("UPDATE feedback_items SET download_ok = 1 WHERE run_id = ? AND canonical_url = ?", (run_id, cu))
+    elif event == "rate" and rating in (-1, 0, 1):
+        tag = reason_tag if (rating == -1 and reason_tag in REASON_LABELS) else ""
+        c.execute("UPDATE feedback_items SET rating = ?, reason_tag = ?, note = ? WHERE run_id = ? AND canonical_url = ?",
+                  (rating, tag, (note or "")[:200], run_id, cu))
+
+
+def log_feedback(run_id: str, urls: list[str], event: str, *, play_mode: str = "",
+                 dwell_ms: int | None = None, played_ms: int | None = None,
+                 rating: int | None = None, reason_tag: str = "", note: str = "",
+                 client: str = "") -> int:
+    """记录用户行为或质量反馈（预览/选片/手动下载/正负评价）。
+    - 严格区分窗口可见停留时长(dwell_ms)与真实媒体播放时长(played_ms)：仅 HTML5 <video>(local/video/relay) 接受 played_ms，
+      跨域 iframe 与外链打开一律记 played_ms=NULL。
+    - 仅计入属于该次检索结果 groups 的候选视频，避免外链条或评测任务污染漏斗分子。"""
+    if event not in _VALID_EVENTS or not urls:
+        return 0
+    resolved = _resolve_run_videos(run_id)
+    if not resolved or resolved[0]:
+        return 0
+    vmap = resolved[1]
+    mode = (play_mode or "").strip().lower()[:24]
+    clean_dwell = max(0, min(int(dwell_ms), 3_600_000)) if (event == "preview" and dwell_ms is not None and mode != "external") else None
+    clean_played = (max(0, min(int(played_ms), 3_600_000))
+                    if (event == "preview" and mode in _PLAYABLE_VIDEO_MODES and played_ms is not None) else None)
+    clean_rating = int(rating) if (event == "rate" and rating in (-1, 0, 1)) else None
+    clean_tag = reason_tag.strip() if (clean_rating == -1 and reason_tag.strip() in REASON_LABELS) else ""
+    clean_note = (note or "").strip()[:200]
+    who = client or WEB
+
+    matched = []
+    seen = set()
+    for u in urls:
+        cu = canonical((u or "").strip())
+        if cu and cu in vmap and cu not in seen:
+            seen.add(cu)
+            matched.append((cu, vmap[cu]))
+    if not matched:
+        return 0
+
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    try:
+        _ensure_init()
+        with _lock, _conn() as c:
+            for cu, meta in matched:
+                c.execute(
+                    "INSERT INTO feedback_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (now, day, run_id.strip(), cu, meta.get("platform", ""), meta.get("dim", ""),
+                     event, mode, clean_dwell, clean_played, clean_rating, clean_tag, clean_note, who),
+                )
+                if event != "auto_download":
+                    _upsert_feedback_item(c, now, run_id.strip(), cu, meta, event,
+                                          clean_dwell, clean_played, clean_rating, clean_tag, clean_note, who)
+        return len(matched)
+    except Exception as e:
+        print(f"[stats] log_feedback 写入失败：{e}", file=sys.stderr)
+        return 0
+
+
+def log_download_results(run_id: str, results: list[dict], *, client: str = "") -> None:
+    """下载完成后回写成功落盘状态；仅已登记 download_request 的手动下载条目会计入手动选片/下载转化漏斗。"""
+    ok_urls = [r["url"] for r in (results or []) if r.get("ok") and r.get("url")]
+    if not ok_urls:
+        return
+    log_feedback(run_id, ok_urls, "download_ok", client=client)
+
+
+def get_run_feedback(run_id: str, result: dict | None = None) -> dict[str, dict]:
+    """返回单次检索各候选视频的已保存反馈状态（同时兼容原始 URL 与规范化 URL 键）。"""
+    rid = (run_id or "").strip()
+    if not rid:
+        return {}
+    try:
+        _ensure_init()
+        with _conn() as c:
+            rows = c.execute(
+                "SELECT canonical_url, rating, reason_tag, note, preview_count, selected_state, download_ok "
+                "FROM feedback_items WHERE run_id = ?", (rid,),
+            ).fetchall()
+        by_canon = {r["canonical_url"]: dict(r) for r in rows}
+        if not result or not by_canon:
+            return by_canon
+        out = dict(by_canon)
+        for g in result.get("groups", []):
+            for v in g.get("videos", []):
+                u = v.get("url") or ""
+                cu = canonical(u)
+                if u and cu in by_canon:
+                    out[u] = by_canon[cu]
+        return out
+    except sqlite3.Error:
+        return {}
+
+
+def feedback_summary(days: int = 7) -> dict:
+    """统一漏斗与反馈统计口径：
+    1. 会话漏斗（按去重 run_id，分母为周期内成功完成的检索数 ok_runs）：成功检索 → 预览 → 净选片 → 发起下载 → 下载成功；
+    2. 条目漏斗（按去重 (run_id, canonical_url)，分母为同期成功检索保留视频总数 kept_total）：保留视频 → 预览 → 净选片 → 下载；
+    3. 预览时长显式拆分为「窗口可见停留时长(dwell_ms)」与「<video>实际播放时长(played_ms，不含跨域 iframe)」。"""
+    _ensure_init()
+    since = time.time() - days * 86400
+    with _conn() as c:
+        cohort_rows = c.execute("""
+            SELECT run_id, MAX(kept_count) AS kept_count
+            FROM video_searches
+            WHERE ts >= ? AND COALESCE(status, 'done') = 'done' AND run_id != ''
+            GROUP BY run_id""", (since,)).fetchall()
+        cohort = {r["run_id"]: (r["kept_count"] or 0) for r in cohort_rows}
+        ok_runs = len(cohort)
+        kept_total = sum(cohort.values())
+
+        run_preview = run_select = run_dl_req = run_dl_ok = 0
+        item_preview = item_select = item_dl_req = item_dl_ok = 0
+        if cohort:
+            placeholders = ",".join("?" for _ in cohort)
+            c_args = tuple(cohort.keys())
+            f_rows = c.execute(f"""
+                SELECT run_id,
+                       MAX(CASE WHEN preview_count > 0 THEN 1 ELSE 0 END) AS has_prev,
+                       MAX(CASE WHEN selected_state = 1 OR download_req_count > 0 THEN 1 ELSE 0 END) AS has_sel,
+                       MAX(CASE WHEN download_req_count > 0 THEN 1 ELSE 0 END) AS has_dl,
+                       MAX(CASE WHEN download_req_count > 0 AND download_ok = 1 THEN 1 ELSE 0 END) AS has_dl_ok,
+                       SUM(CASE WHEN preview_count > 0 THEN 1 ELSE 0 END) AS n_prev,
+                       SUM(CASE WHEN selected_state = 1 OR download_req_count > 0 THEN 1 ELSE 0 END) AS n_sel,
+                       SUM(CASE WHEN download_req_count > 0 THEN 1 ELSE 0 END) AS n_dl,
+                       SUM(CASE WHEN download_req_count > 0 AND download_ok = 1 THEN 1 ELSE 0 END) AS n_dl_ok
+                FROM feedback_items WHERE run_id IN ({placeholders})
+                GROUP BY run_id""", c_args).fetchall()
+            for r in f_rows:
+                run_preview += r["has_prev"] or 0
+                run_select += r["has_sel"] or 0
+                run_dl_req += r["has_dl"] or 0
+                run_dl_ok += r["has_dl_ok"] or 0
+                item_preview += r["n_prev"] or 0
+                item_select += r["n_sel"] or 0
+                item_dl_req += r["n_dl"] or 0
+                item_dl_ok += r["n_dl_ok"] or 0
+
+        dur_row = dict(c.execute("""
+            SELECT COUNT(*) AS preview_events,
+                   COALESCE(SUM(CASE WHEN dwell_ms IS NOT NULL AND dwell_ms > 0 THEN 1 ELSE 0 END), 0) AS dwell_events,
+                   CAST(COALESCE(AVG(CASE WHEN dwell_ms IS NOT NULL AND dwell_ms > 0 THEN dwell_ms END), 0) AS INT) AS avg_dwell_ms,
+                   COALESCE(SUM(CASE WHEN played_ms IS NOT NULL THEN 1 ELSE 0 END), 0) AS played_events,
+                   COALESCE(SUM(CASE WHEN played_ms IS NULL THEN 1 ELSE 0 END), 0) AS unmeasured_play_events,
+                   CAST(COALESCE(AVG(CASE WHEN played_ms IS NOT NULL THEN played_ms END), 0) AS INT) AS avg_played_ms
+            FROM feedback_events WHERE ts >= ? AND event = 'preview'""", (since,)).fetchone())
+
+        rating_rows = c.execute("""
+            SELECT rating, reason_tag, COUNT(*) AS cnt
+            FROM feedback_items
+            WHERE updated_ts >= ? AND rating IN (-1, 1)
+            GROUP BY rating, reason_tag""", (since,)).fetchall()
+        pos_n = sum(r["cnt"] for r in rating_rows if r["rating"] == 1)
+        neg_n = sum(r["cnt"] for r in rating_rows if r["rating"] == -1)
+        neg_by_reason = Counter()
+        for r in rating_rows:
+            if r["rating"] == -1:
+                neg_by_reason[r["reason_tag"] or "other"] += r["cnt"]
+
+        neg_items = [dict(r) for r in c.execute("""
+            SELECT updated_ts, run_id, canonical_url, platform, dim, score, reason_tag, note, client
+            FROM feedback_items
+            WHERE updated_ts >= ? AND rating = -1
+            ORDER BY updated_ts DESC LIMIT 20""", (since,))]
+
+    title_lookup = {
+        (v["run_id"], canonical(v["url"])): v["title"]
+        for v in _load_index()["videos"]
+    }
+    for it in neg_items:
+        it["time"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(it.pop("updated_ts")))
+        it["reason_label"] = REASON_LABELS.get(it["reason_tag"] or "", "未分类问题")
+        it["title"] = title_lookup.get((it["run_id"], it["canonical_url"]), it["canonical_url"])
+
+    return {
+        "days": days,
+        "session_funnel": {
+            "ok_runs": ok_runs,
+            "preview_runs": run_preview,
+            "select_runs": run_select,
+            "download_runs": run_dl_req,
+            "download_ok_runs": run_dl_ok,
+            "preview_rate": round(run_preview / ok_runs, 4) if ok_runs else None,
+            "select_rate": round(run_select / ok_runs, 4) if ok_runs else None,
+            "download_rate": round(run_dl_req / ok_runs, 4) if ok_runs else None,
+            "download_ok_rate": round(run_dl_ok / ok_runs, 4) if ok_runs else None,
+        },
+        "item_funnel": {
+            "kept_items": kept_total,
+            "preview_items": item_preview,
+            "select_items": item_select,
+            "download_items": item_dl_req,
+            "download_ok_items": item_dl_ok,
+            "preview_rate": round(item_preview / kept_total, 4) if kept_total else None,
+            "select_rate": round(item_select / kept_total, 4) if kept_total else None,
+            "download_rate": round(item_dl_req / kept_total, 4) if kept_total else None,
+        },
+        "playback": dur_row,
+        "ratings": {
+            "positive": pos_n,
+            "negative": neg_n,
+            "by_reason": [[REASON_LABELS.get(k, k), n] for k, n in neg_by_reason.most_common()],
+            "recent_negative": neg_items,
+        },
+    }
 
 
 def api_usage(days: int = 7) -> dict:
+    _ensure_init()
     since = time.time() - days * 86400
     with _conn() as c:
         by_client = [dict(r) for r in c.execute("""
@@ -247,7 +624,7 @@ def api_usage(days: int = 7) -> dict:
         by_status = {str(r[0]): r[1] for r in c.execute(
             "SELECT status, COUNT(*) FROM requests WHERE ts >= ? GROUP BY status ORDER BY status", (since,))}
         per_day = {r[0]: r[1] for r in c.execute(
-            "SELECT day, COUNT(*) FROM requests WHERE ts >= ? GROUP BY day", (since,))}
+            "SELECT day, COUNT(*) FROM requests WHERE day IS NOT NULL AND ts >= ? GROUP BY day", (since,))}
     for r in by_client:
         r["last"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.pop("last_ts")))
     return {"days": days, "by_client": by_client, "by_route": by_route, "by_status": by_status,
@@ -256,6 +633,7 @@ def api_usage(days: int = 7) -> dict:
 
 
 def recent_requests(limit: int = 100, client: str = "", errors_only: bool = False) -> list[dict]:
+    _ensure_init()
     sql, args = "SELECT * FROM requests WHERE 1=1", []
     if client:
         sql += " AND client = ?"
@@ -281,9 +659,21 @@ def _fill_days(counts: dict, days: int) -> list[dict]:
 _index = {"sig": None, "runs": [], "videos": []}
 
 
+def _vids_sig(run_dir) -> tuple[str, ...]:
+    vd = run_dir / "videos"
+    if not vd.is_dir():
+        return ()
+    try:
+        return tuple(sorted(p.name for p in vd.iterdir() if p.is_file()))
+    except OSError:
+        return ()
+
+
 def _load_index():
+    from . import pipeline
     files = sorted(config.RUNS_DIR.glob("*/result.json"))
-    sig = tuple((f.parent.name, f.stat().st_mtime) for f in files)
+    sig = tuple((f.parent.name, st.st_mtime_ns, st.st_size, _vids_sig(f.parent))
+                for f in files if (st := f.stat()))
     if sig == _index["sig"]:
         return _index
     runs, videos = [], []
@@ -292,12 +682,18 @@ def _load_index():
             r = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        p = r.get("analysis", {}).get("product", {})
-        dl = {d["url"]: d for d in r.get("downloads", [])}
         if r.get("eval_run"):
             continue
+        p = r.get("analysis", {}).get("product", {})
+        dl, dl_canon = {}, {}
+        for raw_d in r.get("downloads", []):
+            cd = pipeline.check_download(f.parent, raw_d)
+            dl[cd["url"]] = cd
+            dl_canon.setdefault(canonical(cd["url"]), cd)
+        is_ext_tenant = bool(str(r.get("client") or "").strip())
         who = r.get("client") or WEB
         run = {"run_id": r["run_id"], "created": r.get("created", ""), "client": who,
+               "web_accessible": not is_ext_tenant,
                "product": p.get("name", ""), "brand": p.get("brand", ""), "category": p.get("category", ""),
                "brief": r.get("brief", ""), "sources": r.get("sources", []), "stats": r.get("stats", {}),
                "kept": 0, "kept_fallback": 0,
@@ -309,9 +705,10 @@ def _load_index():
                 if v.get("rank_fallback") or v.get("score") is None:
                     run["kept_fallback"] += 1
                     continue
-                d = dl.get(v["url"])
+                d = dl.get(v["url"]) or dl_canon.get(canonical(v["url"]))
+                has_dl = bool(d and d.get("ok"))
                 videos.append({
-                    "run_id": r["run_id"], "created": run["created"], "client": who,
+                    "run_id": "" if is_ext_tenant else r["run_id"], "created": run["created"], "client": who,
                     "product": run["product"], "brand": run["brand"], "category": run["category"],
                     "dim": g.get("key", ""), "dim_name": g.get("name", ""),
                     **{k: v.get(k) for k in ("platform", "url", "title", "channel", "duration", "views",
@@ -319,7 +716,8 @@ def _load_index():
                     # 加类型识别之前的旧结果没有 vtype，按标题关键词粗分
                     "vtype": (vt := v.get("vtype") or filters.guess_type(v)), "vtype_name": filters.TYPE_NAMES[vt],
                     "vtype_guessed": not v.get("vtype"),
-                    "local": f"/runs/{r['run_id']}/{d['file']}" if d and d.get("ok") else ""})
+                    "downloaded": has_dl,
+                    "local": f"/runs/{r['run_id']}/{d['file']}" if (has_dl and not is_ext_tenant) else ""})
         runs.append(run)
     _index.update(sig=sig, runs=runs, videos=videos)
     return _index
@@ -337,7 +735,7 @@ def search_videos(q: str = "", platform: str = "", dim: str = "", min_score: flo
     def hit(v):
         if platform and v["platform"] != platform or dim and v["dim"] != dim or client and v["client"] != client:
             return False
-        if (v["score"] or 0) < min_score or downloaded and not v["local"] or ad_only and not v["is_ad"]:
+        if (v["score"] or 0) < min_score or downloaded and not v.get("downloaded") or ad_only and not v["is_ad"]:
             return False
         if types and v["vtype"] not in types:
             return False
@@ -350,7 +748,7 @@ def search_videos(q: str = "", platform: str = "", dim: str = "", min_score: flo
         best = {}
         for v in found:
             k = v["url"]
-            if k not in best or (bool(v["local"]), v["score"] or 0) > (bool(best[k]["local"]), best[k]["score"] or 0):
+            if k not in best or (bool(v.get("downloaded")), v["score"] or 0) > (bool(best[k].get("downloaded")), best[k]["score"] or 0):
                 best[k] = v
         found = list(best.values())
     key = {"score": lambda v: (v["score"] or 0, v["created"]), "new": lambda v: v["created"],
@@ -395,7 +793,7 @@ def overview(days: int = 30) -> dict:
             "runs_total": len(runs), "runs_today": per_day.get(today, 0),
             "runs_7d": sum(n for d, n in per_day.items() if d >= week),
             "videos_unique": len(uniq), "videos_ad": sum(1 for v in uniq.values() if v["is_ad"]),
-            "videos_downloaded": sum(1 for v in uniq.values() if v["local"]),
+            "videos_downloaded": sum(1 for v in uniq.values() if v.get("downloaded")),
             "avg_kept": round(sum(r["kept"] for r in runs) / len(runs), 1) if runs else 0,
             "task_success_rate": round(100 * sum(t["status"] == "done" for t in finished) / len(finished), 1)
             if finished else None,
@@ -423,7 +821,10 @@ def task_log(limit: int = 200, client: str = "", kind: str = "", status: str = "
         who = t["meta"].get("client") or WEB
         if client and who != client or kind and t["kind"] != kind or status and t["status"] != status:
             continue
-        out.append({**t, "client": who,  # recent() 已去掉重试规格并算好 can_retry "wait": _secs(t["created"], t["started"]),
+        is_ext = bool(str(t["meta"].get("client") or "").strip())
+        out.append({**t, "client": who, "web_accessible": not is_ext,
+                    "can_retry": t.get("can_retry", False) and not is_ext,
+                    "wait": _secs(t["created"], t["started"]),
                     "duration": _secs(t["started"], t["finished"]),
                     "external_id": t["meta"].get("external_id"),
                     "platforms": len(t["meta"].get("platforms", []))})

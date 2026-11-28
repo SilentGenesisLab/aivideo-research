@@ -27,6 +27,15 @@
           justify-content:center; text-align:center; color:var(--muted); cursor:pointer; overflow:hidden; }
   .drop img { max-width:100%; max-height:100%; object-fit:contain; }
   .dropwrap { position:relative; align-self:start; }
+  .modes { display:grid; grid-template-columns:1fr 1fr; gap:4px; background:var(--bg); padding:3px;
+           border-radius:8px; border:1px solid var(--line); margin-bottom:8px; }
+  .modes button { background:transparent; color:var(--muted); padding:5px 8px; font-size:13px; border-radius:6px; }
+  .modes button.on { background:var(--card); color:var(--accent); font-weight:600; box-shadow:0 1px 2px rgba(0,0,0,.06); }
+  .textpane { border:1px solid var(--line); border-radius:10px; padding:12px; background:var(--bg);
+              display:flex; flex-direction:column; gap:10px; min-height:220px; justify-content:center; }
+  .textpane input[type=text] { width:100%; background:var(--card); }
+  .hthumb { width:56px; height:56px; border-radius:6px; background:var(--accent-soft); color:var(--accent);
+            display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:600; }
   .clearimg { position:absolute; top:8px; right:8px; width:28px; height:28px; padding:0; border-radius:50%;
               background:rgba(0,0,0,.6); color:#fff; font-size:18px; line-height:28px; text-align:center; }
   .clearimg:hover { background:var(--bad); }
@@ -61,8 +70,20 @@
   .vt:hover { color:var(--accent); }
   .meta { color:var(--muted); font-size:12px; }
   .ref { font-size:13px; } .ref::before { content:"参考："; color:var(--accent); font-weight:600; }
-  .pick { margin-top:auto; display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--muted); }
+  .pick { margin-top:auto; display:flex; flex-wrap:wrap; gap:6px 8px; justify-content:space-between; align-items:center; font-size:12px; color:var(--muted); }
   .dl a { color:var(--ok); }
+  .graytip { background:#fffbeb; border:1px solid #fde68a; color:#92400e; border-radius:10px; padding:10px 14px; margin-bottom:14px; font-size:13px; }
+  @media (prefers-color-scheme: dark) {
+    .graytip { background:#352811; border-color:#78350f; color:#fcd34d; }
+  }
+  .fbar { display:inline-flex; gap:4px; align-items:center; }
+  .fbtn { background:transparent; color:var(--muted); border:1px solid var(--line); border-radius:12px; padding:1px 8px; font-size:12px; cursor:pointer; }
+  .fbtn.pos { border-color:var(--ok); color:var(--ok); background:#e8f7ee; }
+  .fbtn.neg { border-color:var(--bad); color:var(--bad); background:#fdecec; }
+  @media (prefers-color-scheme: dark) {
+    .fbtn.pos { background:#173326; } .fbtn.neg { background:#3a1d1d; }
+  }
+  .rtag { font-size:11px; padding:1px 4px; border-radius:6px; max-width:118px; }
   table { width:100%; border-collapse:collapse; } td, th { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-weight:500; } td a { color:var(--accent); word-break:break-all; }
   .bar { position:sticky; bottom:12px; display:flex; gap:10px; align-items:center; justify-content:flex-end;
@@ -80,7 +101,7 @@
   .hrow .t { font-weight:600; } .hrow .m { font-size:12px; color:var(--muted); }
   .hrow .acts { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
   .hrow button { padding:5px 10px; font-size:12px; }
-  @media (max-width:600px) { .hrow { grid-template-columns:44px 1fr; } .hrow img { width:44px; height:44px; }
+  @media (max-width:600px) { .hrow { grid-template-columns:44px 1fr; } .hrow img, .hthumb { width:44px; height:44px; }
     .hrow .acts { grid-column:1/-1; justify-content:flex-start; } }
   .tasks { display:flex; flex-direction:column; gap:6px; max-height:300px; overflow-y:auto; }
   .task { display:grid; grid-template-columns:auto 1fr auto; gap:10px; align-items:center;
@@ -139,16 +160,30 @@
 <body>
 <script src="/static/layout.js?v=4"></script>
 <div class="wrap">
-  <h1>视频检索</h1>
-  <p class="sub">上传产品图 → AI 拆解关键词 → 多平台检索参考广告片 → 可选下载</p>
+  <h1>视频检索 <span class="live">内部灰度 · 候选池</span></h1>
+  <p class="sub">上传产品图或输入品牌/产品名 → AI 拆解关键词 → 多平台检索候选参考片（拉片前须人工看片核实） → 可选下载</p>
 
   <div class="card">
     <div class="form">
       <div class="dropwrap">
-        <label class="drop" id="drop"><span>点击或拖入产品图<br><small>jpg / png / webp</small></span>
-          <input type="file" id="file" accept="image/*" hidden></label>
-        <button type="button" class="clearimg hidden" id="clearimg" aria-label="删除这张图片" title="删除这张图片">×</button>
-        <div class="draftnote" id="draftnote"></div>
+        <div class="modes" role="tablist" aria-label="检索方式">
+          <button type="button" class="on" data-mode="image">传产品图</button>
+          <button type="button" data-mode="text">文字检索</button>
+        </div>
+        <div id="imgpane" style="position:relative">
+          <label class="drop" id="drop"><span>点击或拖入产品图<br><small>jpg / png / webp</small></span>
+            <input type="file" id="file" accept="image/*" hidden></label>
+          <button type="button" class="clearimg hidden" id="clearimg" aria-label="删除这张图片" title="删除这张图片">×</button>
+          <div class="draftnote" id="draftnote"></div>
+        </div>
+        <div id="textpane" class="textpane hidden">
+          <div class="opts" style="margin:0;gap:8px 14px">
+            <label><input type="radio" name="qtype" value="product" checked> 产品名</label>
+            <label><input type="radio" name="qtype" value="brand"> 品牌名</label>
+          </div>
+          <input type="text" id="qtext" maxlength="100" placeholder="输入产品名，如：元气森林气泡水">
+          <div class="note" id="qhint">按本品 + 同品类 + 竞品拆词检索</div>
+        </div>
       </div>
       <div>
         <textarea id="brief" placeholder="（可选）补充简报：商业目标、目标人群、想要的调性、竞品……"></textarea>
@@ -180,8 +215,8 @@
         <div class="opts">
           <label>时长 <input type="number" id="mindur" value="0" min="0" max="3600" style="width:64px"> ~
             <input type="number" id="maxdur" value="300" min="15" max="3600" style="width:72px"> 秒</label>
-          <label>AI 评分 ≥ <select id="minscore"><option>3</option><option>4</option><option selected>5</option>
-            <option>6</option><option>7</option><option>8</option></select></label>
+          <label>AI 评分 ≥ <select id="minscore"><option>3</option><option>4</option><option>5</option>
+            <option selected>6</option><option>7</option><option>8</option></select></label>
         </div>
         <div class="opts">
           <label>检索后
@@ -224,12 +259,32 @@
   <button id="dlbtn" disabled>下载所选</button>
 </div>
 
-<script src="/static/player.js?v=3"></script>
+<script src="/static/player.js?v=5"></script>
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const safeUrl = u => /^https?:\/\//i.test(u || "") ? u : "#";
-let file = null, current = null;
+let file = null, current = null, mode = "image";
+const qtypeVal = () => (document.querySelector("[name=qtype]:checked") || {}).value || "product";
+const canSubmit = () => mode === "text" ? !!$("#qtext").value.trim() : !!file;
+function syncGo() { $("#go").disabled = !canSubmit(); }
+function syncQueryHint() {
+  const isBrand = qtypeVal() === "brand";
+  $("#qtext").placeholder = isBrand ? "输入品牌名，如：三顿半、Nike" : "输入产品名，如：元气森林气泡水";
+  $("#qhint").textContent = isBrand ? "按品牌官方 + 全产品线 + 竞品拆词检索" : "按本品 + 同品类 + 竞品拆词检索";
+}
+function setMode(m) {
+  mode = m === "text" ? "text" : "image";
+  document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("on", b.dataset.mode === mode));
+  $("#imgpane").classList.toggle("hidden", mode !== "image");
+  $("#textpane").classList.toggle("hidden", mode !== "text");
+  syncQueryHint();
+  syncGo();
+}
+document.querySelectorAll("[data-mode]").forEach(b => b.onclick = () => { setMode(b.dataset.mode); saveDraft(); });
+document.querySelectorAll("[name=qtype]").forEach(r => r.onchange = () => { syncQueryHint(); syncGo(); });
+$("#qtext").oninput = syncGo;
+$("#qtext").onkeydown = e => { if (e.key === "Enter" && !e.isComposing && !$("#go").disabled) { e.preventDefault(); $("#go").click(); } };
 
 $("#file").onchange = e => setFile(e.target.files[0]);
 $("#drop").ondragover = e => e.preventDefault();
@@ -244,7 +299,7 @@ function setFile(f, save = true) {
   $("#drop").innerHTML = `<img src="${fileUrl}" alt="产品图"><input type="file" id="file" accept="image/*" hidden>`;
   $("#file").onchange = e => setFile(e.target.files[0]);
   $("#clearimg").classList.remove("hidden");
-  $("#go").disabled = false;
+  syncGo();
   if (save) idb("put", f);
 }
 function clearImage() {
@@ -254,7 +309,7 @@ function clearImage() {
   $("#file").onchange = e => setFile(e.target.files[0]);
   $("#clearimg").classList.add("hidden");
   $("#draftnote").textContent = "";
-  $("#go").disabled = true;
+  syncGo();
   idb("delete");
 }
 $("#clearimg").onclick = clearImage;
@@ -293,7 +348,8 @@ let SOURCES_READY = false;
 function saveDraft() {
   clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
-    const next = {brief: $("#brief").value,
+    const next = {mode, query: $("#qtext").value, query_type: qtypeVal(),
+                  brief: $("#brief").value,
                   sources: document.querySelector(".pf") ? checkedSources() : draft.sources,
                   filters: document.querySelector("#ftypes .tchip") ? formFilters() : draft.filters,
                   min_score: $("#minscore").value, depth: $("#depth").value, target_count: $("#tcount").value,
@@ -307,6 +363,11 @@ function saveDraft() {
 }
 function restoreDraft() {
   const d = draft;
+  if (d.query != null) $("#qtext").value = d.query;
+  if (d.query_type === "brand" || d.query_type === "product") {
+    document.querySelector(`[name=qtype][value=${d.query_type}]`).checked = true;
+  }
+  setMode(d.mode === "text" ? "text" : "image");
   if (d.brief != null) $("#brief").value = d.brief;
   if (d.min_score) $("#minscore").value = d.min_score;
   if (d.depth) $("#depth").value = d.depth;
@@ -418,11 +479,12 @@ function renderHistory(runs) {
   if (!runs.length) { $("#hist").innerHTML = `<span class="note">还没有检索记录</span>`; return; }
   $("#hist").innerHTML = runs.map(r => `
     <div class="hrow ${current && current.run_id === r.run_id ? "on" : ""}">
-      <img src="${esc(r.thumb || r.image)}" alt="" loading="lazy" decoding="async">
-      <div><div class="t">${esc(r.product || "未识别")}${r.brief ? ` <span class="m">· ${esc(r.brief.slice(0, 40))}</span>` : ""}</div>
+      ${r.thumb || r.image ? `<img src="${esc(r.thumb || r.image)}" alt="" loading="lazy" decoding="async">`
+                           : `<div class="hthumb">${r.query_type === "brand" ? "品牌" : "产品"}</div>`}
+      <div><div class="t">${esc(r.product || r.query || "未识别")}${r.brief ? ` <span class="m">· ${esc(r.brief.slice(0, 40))}</span>` : ""}</div>
         <div class="m">${esc(r.created)}${r.filters ? ` · <span title="${esc(r.filters)}">筛选：${esc(r.filters.slice(0, 30))}</span>` : ""} · ${r.kept} 条参考片 · ${r.platforms.length} 个来源（${esc(r.platforms.join("、"))}）${r.downloads ? ` · 已下载 ${r.downloads}` : ""}</div></div>
       <div class="acts"><button class="ghost" data-view="${esc(r.run_id)}">查看</button>
-        <button class="ghost" data-rerun="${esc(r.run_id)}" title="用上方勾选的渠道和筛选条件，以同一张产品图和简报重新检索">用当前渠道和筛选重新检索</button></div>
+        <button class="ghost" data-rerun="${esc(r.run_id)}" title="用上方勾选的渠道和筛选条件，按原检索输入和简报重新检索">用当前渠道和筛选重新检索</button></div>
     </div>`).join("");
   document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => userView(b.dataset.view));
   document.querySelectorAll("[data-rerun]").forEach(b => b.onclick = () => rerun(b.dataset.rerun));
@@ -434,7 +496,7 @@ function rememberView(v) { try { localStorage.setItem(VIEW_KEY, JSON.stringify(v
 function userView(id) { live.show = false; viewRun(id); }  // 用户主动查看别的结果：中间态不再覆盖页面
 
 async function viewRun(id, scroll = true, quiet = false) {
-  const r = await fetch(`/runs/${encodeURIComponent(id)}/result.json`, {cache: "no-store"});
+  const r = await fetch(`/api/runs/${encodeURIComponent(id)}`, {cache: "no-store"});
   if (!r.ok) { if (!quiet) alert("读取失败"); else rememberView({}); return; }
   render(await r.json());
   if (!live.id) rememberView({run: id});
@@ -457,7 +519,7 @@ async function submitTask(promise, label) {
     $("#log").textContent = `已加入任务队列：${label}。结果会边检索边显示，也可以继续上传下一张图提交新任务。`;
     watch(follow, label);
   } catch (e) { $("#log").innerHTML = `<span class="err">提交失败：${esc(e.message)}</span>`; }
-  $("#go").disabled = !file;
+  syncGo();
   refreshTasks();
 }
 
@@ -526,16 +588,26 @@ function rerun(id) {
 }
 
 $("#go").onclick = () => {
+  if (!canSubmit()) return;
   const pfs = checkedSources();
   if (!pfs.length) return alert("请至少勾选一个检索渠道");
   const fd = new FormData();
-  fd.append("image", file); fd.append("brief", $("#brief").value);
+  let label = "";
+  if (mode === "text") {
+    const q = $("#qtext").value.trim(), qt = qtypeVal();
+    fd.append("query", q); fd.append("query_type", qt);
+    label = `${qt === "brand" ? "品牌" : "产品"}：${q}`;
+  } else {
+    fd.append("image", file);
+    label = $("#brief").value.trim().slice(0, 20) || file.name;
+  }
+  fd.append("brief", $("#brief").value);
   fd.append("platforms", pfs.join(","));
   fd.append("depth", $("#depth").value); fd.append("target_count", +$("#tcount").value || 50);
   fd.append("max_duration", $("#maxdur").value);
   fd.append("min_score", $("#minscore").value); fd.append("filters", JSON.stringify(formFilters()));
   fd.append("download_mode", $("#dlmode").value); fd.append("download_top", $("#dltop").value);
-  submitTask(fetch("/api/search", {method: "POST", body: fd}), $("#brief").value.trim().slice(0, 20) || file.name);
+  submitTask(fetch("/api/search", {method: "POST", body: fd}), label);
 };
 
 // ---------- 跟踪单个任务：进度条 + 中间结果提前渲染 ----------
@@ -602,12 +674,23 @@ async function pollLive() {
 const fmtDur = s => s ? `${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}` : "-";
 const fmtViews = n => n == null ? "-" : n >= 1e4 ? (n/1e4).toFixed(1) + "万" : n;
 
+function sendFeedback(payload) {
+  if (!payload || !payload.run_id) return;
+  fetch("/api/feedback", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  }).catch(() => {});
+}
+
 function render(res) {
   const isLive = !!res.progress;  // 中间结果：没有下载、筛选栏和参考平台抓取
   current = isLive ? null : res;
   const p = res.analysis.product, s = res.stats;
   const dl = Object.fromEntries((res.downloads || []).map(d => [d.url, d]));
-  let h = `<div class="card"><h3 style="margin-top:0">产品画像${isLive ? `<span class="live">检索中 ${res.progress.pct}%</span>` : ""} <span class="note">· ${esc(res.created || "")}${res.brief ? " · " + esc(res.brief) : ""}</span></h3><div class="profile">
+  const ufb = res.user_feedback || {};
+  let h = `<div class="graytip"><b>候选池，需人工看片：</b>当前系统处于内部灰度阶段，评分与参考点仅基于标题、频道、时长、简介等文本元数据生成（未解析视频画面与音轨），无法自动识别标题货不对板或画面水印。用于拉片拆解或复刻前<b>请务必点开看片核实</b>，欢迎在卡片下方标记「可参考 / 错配」。</div>`;
+  h += `<div class="card"><h3 style="margin-top:0">产品画像${isLive ? `<span class="live">检索中 ${res.progress.pct}%</span>` : ""} <span class="note">· ${esc(res.created || "")}${res.brief ? " · " + esc(res.brief) : ""}</span></h3><div class="profile">
     <div><b>品牌</b>${esc(p.brand)}</div><div><b>产品</b>${esc(p.name)}</div>
     <div><b>品类</b>${esc(p.category)}</div><div><b>调性</b>${esc(p.tone)}</div>
     <div><b>人群</b>${esc(p.target_audience)}</div><div><b>竞品</b>${esc((p.competitors||[]).join("、"))}</div>
@@ -620,7 +703,7 @@ function render(res) {
     保留 ${s.kept} 条${s.target ? `（目标 ${s.target}${s.kept < s.target * 0.8 ? "，达标视频不够，可提高检索深度、多选渠道或降低评分门槛" : ""}）` : ""} · ${s.seconds}s ·
     来源分布：${esc(Object.entries(res.groups.flatMap(g => g.videos).reduce((m, v) => (m[v.platform] = (m[v.platform] || 0) + 1, m), {})).map(([k, n]) => k + " " + n).join("、"))} ·
     <a href="/runs/${esc(res.run_id)}/report.md" target="_blank">Markdown 报告</a> ·
-    参考点由 AI 依据标题推断，请看片核实</p>
+    候选池结果（仅依据元数据筛选，请人工看片核实）</p>
     ${filterNote(res)}</div>`}`;
   if (!isLive) h += resultFilterBar(res);
   for (const g of res.groups) {
@@ -629,15 +712,18 @@ function render(res) {
       <div class="learn"><b>参考什么：</b>${esc(g.what_to_learn)}</div>
       <div class="kw">关键词：${esc([...g.queries_zh, ...g.queries_en].join(" / "))}</div>`;
     if (g.pending) h += `<div class="grid">${"<div class=skel>等待结果…</div>".repeat(4)}</div>`;
-    else if (!g.videos.length) h += `<p class="note">未找到达标结果，可调整关键词或去下方参考平台手动搜索。</p>`;
+    else if (!g.videos.length) h += `<p class="note">该维度在当前评分门槛与硬筛选约束下暂无达标候选（未降低质量标准强行填充），可切换“标准/深度”检索或去下方参考平台手动搜索。</p>`;
     h += `<div class="grid">`;
     for (const v of g.videos) {
       const d = dl[v.url];
+      const fb = ufb[v.url] || {};
+      const rating = +fb.rating || 0;
+      const rtag = fb.reason_tag || "mismatch";
       const local = d && d.ok ? `/runs/${res.run_id}/${encodeURI(d.file)}` : "";
-      const pa = playAttrs(v.url, v.title, v.platform, local);
+      const pa = playAttrs(v.url, v.title, v.platform, local, "", isLive ? "" : res.run_id);
       const text = [v.title, v.channel, v.reference, v.description].join(" ").toLowerCase();
       const isFb = !!(v.rank_fallback || v.score == null);
-      h += `<div class="v" data-vt="${esc(v.vtype || "none")}" data-pf="${esc(v.platform)}" data-score="${isFb ? -1 : (+v.score || 0)}"
+      h += `<div class="v" data-url="${esc(v.url)}" data-vt="${esc(v.vtype || "none")}" data-pf="${esc(v.platform)}" data-score="${isFb ? -1 : (+v.score || 0)}"
           data-ad="${v.is_ad ? 1 : 0}" data-text="${esc(text)}"><a class="thumb" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${pa}>
           <img src="${esc(thumbUrl(v.thumbnail, 480))}" loading="lazy" decoding="async" alt=""><span class="play">▶</span>
           <span class="badge">${esc(v.platform)} · ${fmtDur(v.duration)}</span>
@@ -645,8 +731,20 @@ function render(res) {
         <div class="vb"><a class="vt" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${pa}>${esc(v.title)}</a>
           <div class="meta">${esc(v.channel)} · 播放 ${fmtViews(v.views)}${v.published ? " · " + esc(v.published) : ""}</div>
           ${v.reference ? `<div class="ref">${esc(v.reference)}</div>` : ""}
-          <div class="pick">${isLive ? `<span></span>` : `<label><input type="checkbox" class="sel" value="${esc(v.url)}"> 选择下载</label>`}
+          <div class="pick">${isLive ? `<span></span>` : `<label><input type="checkbox" class="sel" value="${esc(v.url)}"> 选择下载</label>
+            <span class="fbar" data-fb-url="${esc(v.url)}">
+              <button type="button" class="fbtn ${rating === 1 ? "pos" : ""}" data-rate="1" title="标记为可参考样本">👍 可参考</button>
+              <button type="button" class="fbtn ${rating === -1 ? "neg" : ""}" data-rate="-1" title="标记错配或低质问题">👎 错配</button>
+              <select class="rtag ${rating === -1 ? "" : "hidden"}" title="错配原因">
+                <option value="mismatch" ${rtag === "mismatch" ? "selected" : ""}>标题不符</option>
+                <option value="off_category" ${rtag === "off_category" ? "selected" : ""}>品类错位</option>
+                <option value="watermark_lowq" ${rtag === "watermark_lowq" ? "selected" : ""}>水印/低质</option>
+                <option value="duplicate" ${rtag === "duplicate" ? "selected" : ""}>重复搬运</option>
+                <option value="other" ${rtag === "other" ? "selected" : ""}>其他问题</option>
+              </select>
+            </span>`}
             <span class="dl">${d ? (d.ok ? `<a href="/runs/${esc(res.run_id)}/${encodeURI(d.file)}" target="_blank">已下载 ${d.size_mb}MB</a>`
+                                      : d.expired ? `<span class="note" title="${esc(d.error)}">文件已过期，可重下</span>`
                                       : `<span class="err" title="${esc(d.error)}">${d.error && d.error.includes("抖音") ? "抖音需配置 cookies" : "下载失败"}</span>`) : ""}</span></div>
         </div></div>`;
     }
@@ -665,14 +763,43 @@ function render(res) {
   $("#out").innerHTML = h;
   bindResultFilter();
   $("#bar").classList.toggle("hidden", isLive || s.kept === 0);
-  document.querySelectorAll(".sel").forEach(c => c.onchange = updSel);
+  document.querySelectorAll(".sel").forEach(c => c.onchange = () => {
+    if (current) sendFeedback({run_id: current.run_id, url: c.value, event: c.checked ? "select" : "unselect"});
+    updSel();
+  });
+  bindCardFeedback();
   updSel();
   if (!isLive) res.platform_links.forEach((pl, i) => pl.direct && loadPlatform(pl, $("#pf" + i)));
 }
 
+function bindCardFeedback() {
+  document.querySelectorAll(".fbar").forEach(bar => {
+    const url = bar.dataset.fbUrl;
+    const posBtn = bar.querySelector('[data-rate="1"]');
+    const negBtn = bar.querySelector('[data-rate="-1"]');
+    const sel = bar.querySelector(".rtag");
+    const sync = (nextRating) => {
+      posBtn.classList.toggle("pos", nextRating === 1);
+      negBtn.classList.toggle("neg", nextRating === -1);
+      sel.classList.toggle("hidden", nextRating !== -1);
+      if (current) {
+        sendFeedback({
+          run_id: current.run_id, url, event: "rate",
+          rating: nextRating, reason_tag: nextRating === -1 ? sel.value : "",
+        });
+        if (!current.user_feedback) current.user_feedback = {};
+        current.user_feedback[url] = {rating: nextRating, reason_tag: nextRating === -1 ? sel.value : ""};
+      }
+    };
+    posBtn.onclick = () => sync(posBtn.classList.contains("pos") ? 0 : 1);
+    negBtn.onclick = () => sync(negBtn.classList.contains("neg") ? 0 : -1);
+    sel.onchange = () => { if (negBtn.classList.contains("neg")) sync(-1); };
+  });
+}
+
 // ---------- 结果筛选（检索后，在已返回的结果里即时过滤，不重新检索） ----------
 const typeName = k => (TYPES.find(t => t.key === k) || {}).name || (k === "other" ? "其他" : k === "none" ? "未分类" : k);
-const REASONS = {duration: "时长不符", exclude: "含排除词", must: "不含必含词", type: "类型不符", ad: "非广告正片", score: "评分过低"};
+const REASONS = {duration: "时长不符", exclude: "含排除词", must: "不含必含词", type: "类型不符", ad: "非广告正片", score: "评分过低", duplicate: "近似重复"};
 function filterNote(res) {
   const f = res.filters, fl = res.stats.filtered || {};
   if (!f) return "";
@@ -729,14 +856,17 @@ function applyResultFilter() {
   document.querySelectorAll(".dim").forEach(card => {
     let n = 0;
     const cards = card.querySelectorAll(".v");
+    const unchecked = [];
     cards.forEach(el => {
       const d = el.dataset, t = d.text;
       const ok = (!ft.size || ft.has(d.vt)) && (!fp.size || fp.has(d.pf)) && (min === 0 || +d.score >= min) && (!ad || d.ad === "1")
         && q.every(w => t.includes(w)) && !ex.some(w => t.includes(w));
       el.classList.toggle("off", !ok);
-      if (!ok) el.querySelector(".sel").checked = false;
+      const cb = el.querySelector(".sel");
+      if (!ok && cb && cb.checked) { cb.checked = false; unchecked.push(cb.value); }
       n += ok;
     });
+    if (unchecked.length && current) sendFeedback({run_id: current.run_id, urls: unchecked, event: "unselect"});
     total += cards.length; shown += n;
     const cnt = card.querySelector("[data-cnt]");
     if (cnt) cnt.textContent = cards.length ? (n === cards.length ? `· ${n} 条` : `· 显示 ${n} / ${cards.length} 条`) : "";
@@ -766,12 +896,16 @@ function updSel() {
 }
 $("#selall").onclick = () => {
   const all = [...document.querySelectorAll(".v:not(.off) .sel")], on = all.some(c => !c.checked);
-  all.forEach(c => c.checked = on); updSel();
+  const changed = all.filter(c => c.checked !== on).map(c => c.value);
+  all.forEach(c => c.checked = on);
+  if (changed.length && current) sendFeedback({run_id: current.run_id, urls: changed, event: on ? "select" : "unselect"});
+  updSel();
 };
 $("#dlbtn").onclick = () => {
   const urls = [...document.querySelectorAll(".sel:checked")].map(c => c.value);
   submitTask(fetch("/api/download", {method: "POST", headers: {"Content-Type": "application/json"},
                                      body: JSON.stringify({run_id: current.run_id, urls})}), `下载 ${urls.length} 条视频`);
+  // 提交下载后仅清理界面复选框，不发 unselect 事件，后端 /api/download 已登记 download_request 与选片闭环
   document.querySelectorAll(".sel:checked").forEach(c => c.checked = false);
   updSel();
 };
