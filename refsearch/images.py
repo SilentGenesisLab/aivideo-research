@@ -76,18 +76,15 @@ def local_thumb(rel: str, width: int) -> Path | None:
 
 
 def remote_thumb(url: str, width: int) -> Path | None:
-    """外站封面图：服务器代为下载，缩小后缓存。"""
+    """外站封面图：服务器代为下载（逐跳校验公网地址防 SSRF），缩小后缓存。"""
     def fetch():
-        security.check_public_url(url)
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=8, stream=True)
-        r.raise_for_status()
-        if not r.headers.get("content-type", "image/").startswith("image/"):
+        _, status, hdrs, data = security.safe_get(
+            url, headers={"User-Agent": UA}, timeout=8, max_redirects=4, max_bytes=MAX_BYTES,
+        )
+        if status >= 400:
+            raise ValueError(f"http {status}")
+        if not hdrs.get("content-type", "image/").startswith("image/"):
             raise ValueError("not image")
-        data = b""
-        for chunk in r.iter_content(65536):
-            data += chunk
-            if len(data) > MAX_BYTES:
-                raise ValueError("too large")
         return data
 
     return _cached(f"url:{url}", width, fetch)

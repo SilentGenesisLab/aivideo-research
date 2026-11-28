@@ -22,15 +22,30 @@ _PLATFORM_PROXY_KEY = {"YouTube": "youtube", "TikTok": "tiktok", "Bilibili": "bi
 
 
 # ---------------- 下载缓存：同一视频同一清晰度只下载一次 ----------------
+_ORIG_RUNS = config.RUNS_DIR
 _IDX = config.RUNS_DIR / "_downloads.json"
 _idx_lock = threading.Lock()
 
 
+def _idx_file() -> Path:
+    if _IDX != _ORIG_RUNS / "_downloads.json":
+        return _IDX
+    return config.RUNS_DIR / "_downloads.json"
+
+
 def _load_idx() -> dict:
     try:
-        return json.loads(_IDX.read_text(encoding="utf-8"))
+        return json.loads(_idx_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+
+
+def _write_idx(idx: dict) -> None:
+    path = _idx_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
 
 
 def cached_path(url: str, max_height: int | None = None) -> Path | None:
@@ -49,28 +64,26 @@ def _remember(url: str, max_height: int, path: Path) -> None:
     with _idx_lock:
         idx = _load_idx()
         idx[f"{canonical(url)}|{max_height}"] = str(path.resolve().relative_to(config.RUNS_DIR.resolve()))
-        tmp = _IDX.with_suffix(".tmp")
-        tmp.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(_IDX)
+        _write_idx(idx)
 
 
 def backfill() -> int:
     """把加入缓存功能之前已下载的视频登记进索引（按默认 720p）。"""
-    idx, n = _load_idx(), 0
-    for f in config.RUNS_DIR.glob("*/result.json"):
-        try:
-            r = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        for d in r.get("downloads", []):
-            p = f.parent / (d.get("file") or "")
-            k = f"{canonical(d['url'])}|720"
-            if d.get("ok") and p.is_file() and k not in idx:
-                idx[k] = str(p.resolve().relative_to(config.RUNS_DIR.resolve()))
-                n += 1
-    if n:
-        with _idx_lock:
-            _IDX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+    with _idx_lock:
+        idx, n = _load_idx(), 0
+        for f in config.RUNS_DIR.glob("*/result.json"):
+            try:
+                r = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            for d in r.get("downloads", []):
+                p = f.parent / (d.get("file") or "")
+                k = f"{canonical(d['url'])}|720"
+                if d.get("ok") and p.is_file() and k not in idx:
+                    idx[k] = str(p.resolve().relative_to(config.RUNS_DIR.resolve()))
+                    n += 1
+        if n:
+            _write_idx(idx)
     return n
 
 
@@ -111,7 +124,7 @@ def download(videos: list[dict], out_dir: Path, max_height: int = 720,
             continue
         stem = f"{v.get('platform','')}_{_safe(str(v.get('id','') or ''), 40)}_{_safe(v.get('title',''))}"
         cmd = [
-            sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist",
+            sys.executable, "-m", "refsearch._ytdlp_safe", "--quiet", "--no-warnings", "--no-playlist",
             "-f", f"bv*[height<={max_height}]+ba/b[height<={max_height}]/b",
             "--merge-output-format", "mp4",
             # 优先 H.264 + AAC：AV1/Opus 在 QuickTime、Premiere、剪映里经常打不开
@@ -178,10 +191,11 @@ def prune_old_downloads(days: float | None = None) -> int:
     """删除各次检索目录（runs/<时间戳>/）里超过保留天数的视频文件；days<=0 表示不清理。
     中转缓存（_cache）和解析缓存（_resolve）各有自己的容量上限，不在这里处理。返回删除的文件数。"""
     days = config.DOWNLOAD_RETENTION_DAYS if days is None else days
-    if not days or days <= 0:
+    if not days or days <= 0 or not config.RUNS_DIR.is_dir():
         return 0
     cutoff = time.time() - days * 86400
     n = 0
+    touched: set[str] = set()
     for run in config.RUNS_DIR.iterdir():
         if not run.is_dir() or run.name.startswith("_"):
             continue
@@ -190,6 +204,16 @@ def prune_old_downloads(days: float | None = None) -> int:
                 if f.is_file() and f.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov") and f.stat().st_mtime < cutoff:
                     f.unlink(missing_ok=True)
                     n += 1
+                    touched.add(run.name)
             except OSError:
                 pass
+    with _idx_lock:
+        idx = _load_idx()
+        alive = {k: rel for k, rel in idx.items() if (config.RUNS_DIR / rel).is_file()}
+        if len(alive) != len(idx):
+            _write_idx(alive)
+    if touched:
+        from . import pipeline
+        for rid in touched:
+            pipeline.sync_downloads(rid)
     return n

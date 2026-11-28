@@ -1,6 +1,7 @@
 """网页登录：登录页 + 签名 Cookie 会话（保留 HTTP Basic Auth 供脚本/curl 使用）。
 
 - 会话 Cookie 内容为 用户名|过期时间|签名，签名密钥含当前密码：改密码后所有旧会话自动失效。
+- 拒绝空白密码及 .env_sample 占位弱口令（如“请设置强密码”），防止复制模板未改即当成已设密。
 - 同一 IP 10 分钟内登录失败 10 次，暂停该 IP 登录 10 分钟。
 """
 import base64
@@ -16,59 +17,70 @@ from . import security
 COOKIE = "vd_session"
 SESSION_TTL = 12 * 3600            # 不勾选“记住我”：12 小时
 REMEMBER_TTL = 30 * 86400          # 勾选“记住我”：30 天
+_PLACEHOLDER_PASSWORDS = frozenset({"", "请设置强密码", "changeme", "your_password", "replace_me"})
 _fails: dict[str, list[float]] = {}
 _lock = threading.Lock()
 
 
 def user() -> str:
-    return os.environ.get("APP_USER", "admin")
+    return (os.environ.get("APP_USER") or "admin").strip() or "admin"
+
+
+def normalize_password(raw: str | None) -> str:
+    val = (raw or "").strip()
+    return "" if val in _PLACEHOLDER_PASSWORDS else val
 
 
 def password() -> str:
-    return os.environ.get("APP_PASSWORD", "")
+    return normalize_password(os.environ.get("APP_PASSWORD", ""))
 
 
-def enabled() -> bool:
-    return bool(password())
+def enabled(pwd: str | None = None) -> bool:
+    return bool(password() if pwd is None else normalize_password(pwd))
 
 
-def check(u: str, p: str) -> bool:
-    return secrets.compare_digest(u.encode(), user().encode()) & secrets.compare_digest(p.encode(), password().encode())
+def check(u: str, p: str, pwd: str | None = None) -> bool:
+    eff = password() if pwd is None else normalize_password(pwd)
+    if not eff:
+        return False
+    return secrets.compare_digest(u.encode(), user().encode()) & secrets.compare_digest(p.encode(), eff.encode())
 
 
-def _key() -> bytes:
-    return hashlib.sha256(security._secret() + b"|" + password().encode()).digest()
+def _key(pwd: str | None = None) -> bytes:
+    eff = password() if pwd is None else normalize_password(pwd)
+    return hashlib.sha256(security._secret() + b"|" + eff.encode()).digest()
 
 
-def make_session(remember: bool) -> tuple[str, int]:
+def make_session(remember: bool, pwd: str | None = None) -> tuple[str, int]:
     ttl = REMEMBER_TTL if remember else SESSION_TTL
     exp = int(time.time()) + ttl
     body = f"{user()}|{exp}"
-    sig = hmac.new(_key(), body.encode(), hashlib.sha256).hexdigest()[:40]
+    sig = hmac.new(_key(pwd), body.encode(), hashlib.sha256).hexdigest()[:40]
     return base64.urlsafe_b64encode(f"{body}|{sig}".encode()).decode(), ttl
 
 
-def read_session(token: str | None) -> str | None:
-    if not token:
+def read_session(token: str | None, pwd: str | None = None) -> str | None:
+    eff = password() if pwd is None else normalize_password(pwd)
+    if not token or not eff:
         return None
     try:
         u, exp, sig = base64.urlsafe_b64decode(token.encode()).decode().rsplit("|", 2)
     except Exception:
         return None
-    want = hmac.new(_key(), f"{u}|{exp}".encode(), hashlib.sha256).hexdigest()[:40]
+    want = hmac.new(_key(eff), f"{u}|{exp}".encode(), hashlib.sha256).hexdigest()[:40]
     if not hmac.compare_digest(want, sig) or int(exp) < time.time() or u != user():
         return None
     return u
 
 
-def check_basic(header: str) -> bool:
+def check_basic(header: str, pwd: str | None = None) -> bool:
     if not header.startswith("Basic "):
         return False
     try:
         u, _, p = base64.b64decode(header[6:]).decode().partition(":")
     except Exception:
         return False
-    return check(u, p)
+    return check(u, p, pwd=pwd)
 
 
 def blocked(ip: str) -> int:

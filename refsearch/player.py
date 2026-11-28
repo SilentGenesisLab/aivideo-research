@@ -1,17 +1,19 @@
-"""站内播放：把视频地址换成可内嵌的官方播放器地址；换不了的，由服务器用 yt-dlp
+"""站内播放：把视频地址换成可内嵌的官方播放器地址；换不了的，由服务器用安全受限的 yt-dlp
 下载一份低清缓存（中转播放），页面用 <video> 直接播放。"""
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 import requests
 
-from . import config, downloader
+from . import config, downloader, security
 from .searchers import UA
 
 CACHE_DIR = config.RUNS_DIR / "_cache"
@@ -60,27 +62,38 @@ def embed_url(url: str) -> str | None:
 
 
 def _page_embed(url: str) -> dict | None:
-    """案例页（数英、Adweek 等）里通常嵌着腾讯/优酷/YouTube 播放器或 mp4，挖出来。"""
+    """案例页（数英、Adweek 等）里通常嵌着腾讯/优酷/YouTube 播放器或 mp4，经安全公网拉取后挖出来。"""
     try:
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=10)
-    except requests.RequestException:
+        _, status, hdrs, raw = security.safe_get(
+            url, headers={"User-Agent": UA}, timeout=10, max_redirects=4, max_bytes=512 * 1024,
+        )
+    except (requests.RequestException, security.UnsafeURL):
         return None
-    if r.status_code != 200:
+    if status != 200:
         return None
-    for src in re.findall(r'<iframe[^>]+src="([^"]+)"', r.text):
+    ctype = hdrs.get("content-type", "text/html").lower()
+    if "html" not in ctype and "text/" not in ctype:
+        return None
+    text = raw.decode("utf-8", errors="ignore")
+    for src in re.findall(r'<iframe[^>]+src="([^"]+)"', text):
         src = src.replace("&amp;", "&")
         src = "https:" + src if src.startswith("//") else src
         if e := embed_url(src):
             return {"kind": "iframe", "src": e}
-    m = re.search(r'https?://[^"\'\s<>]+?\.mp4(?:\?[^"\'\s<>]*)?', r.text)
+    m = re.search(r'https?://[^"\'\s<>]+?\.mp4(?:\?[^"\'\s<>]*)?', text)
     if m:
-        return {"kind": "video", "src": m.group(0).replace("&amp;", "&")}
+        mp4_url = m.group(0).replace("&amp;", "&")
+        try:
+            security.check_public_url(mp4_url)
+            return {"kind": "video", "src": mp4_url}
+        except security.UnsafeURL:
+            return None
     return None
 
 
 def _direct(url: str) -> str | None:
-    """用 yt-dlp 只解析不下载，找一个浏览器能直接播放的单文件（音画一体的 http 直链）。"""
-    cmd = [sys.executable, "-m", "yt_dlp", "-J", "--no-playlist", "--no-warnings",
+    """用安全受限的 yt-dlp 只解析不下载，找一个浏览器能直接播放的单文件（音画一体的公网 http 直链）。"""
+    cmd = [sys.executable, "-m", "refsearch._ytdlp_safe", "-J", "--no-playlist", "--no-warnings",
            "--socket-timeout", "15"]
     if p := _host_proxy(url):
         cmd += ["--proxy", p]
@@ -96,7 +109,12 @@ def _direct(url: str) -> str | None:
     if not ok:
         return None
     small = [f for f in ok if (f.get("height") or 0) <= 720]
-    return (max(small, key=lambda f: f.get("height") or 0) if small else ok[0])["url"]
+    chosen = (max(small, key=lambda f: f.get("height") or 0) if small else ok[0])["url"]
+    try:
+        security.check_public_url(chosen)
+    except security.UnsafeURL:
+        return None
+    return chosen
 
 
 def _host_proxy(url: str) -> str:
@@ -109,11 +127,30 @@ def _host_proxy(url: str) -> str:
     return ""
 
 
+def _cache_dir() -> Path:
+    return config.RUNS_DIR / "_cache"
+
+
+def _stage_to_cache(src_file: Path, url: str) -> str:
+    """将已下载视频零拷贝硬链接至公共播放缓存 _cache，避免向页面或其他租户暴露原始 run_id 目录路径。"""
+    cdir = _cache_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    dest = cdir / f"cached_{_key(url)}_x.mp4"
+    if not dest.is_file():
+        try:
+            os.link(src_file, dest)
+        except OSError:
+            shutil.copy2(src_file, dest)
+    else:
+        dest.touch()
+    return f"/runs/_cache/{dest.name}"
+
+
 def resolve(url: str) -> dict:
-    """返回 {kind: iframe|video|relay, src}；relay 表示需要服务器中转。"""
-    # 服务器上已下载过的直接播放本地文件：最快，也不受外站网络限制（如 YouTube）
-    if (f := downloader.cached_path(url)) and f.suffix == ".mp4":
-        return {"kind": "video", "src": "/runs/" + quote(str(f.relative_to(config.RUNS_DIR))), "local": True}
+    """返回 {kind: iframe|video|relay, src}；入口强制校验公网地址防止 SSRF。"""
+    security.check_public_url(url)
+    if (f := downloader.cached_path(url)) and f.suffix.lower() == ".mp4" and f.is_file():
+        return {"kind": "video", "src": _stage_to_cache(f, url), "local": True}
     if e := embed_url(url):
         return {"kind": "iframe", "src": e}
     if cached := cached_file(url):
@@ -131,14 +168,14 @@ def _key(url: str) -> str:
 
 
 def cached_file(url: str) -> str | None:
-    for f in CACHE_DIR.glob(f"*_{_key(url)}_x.mp4"):
+    for f in _cache_dir().glob(f"*_{_key(url)}_x.mp4"):
         f.touch()
         return f"/runs/_cache/{f.name}"
     return None
 
 
 def _prune():
-    files = sorted(CACHE_DIR.glob("*.mp4"), key=lambda f: f.stat().st_mtime)
+    files = sorted(_cache_dir().glob("*.mp4"), key=lambda f: f.stat().st_mtime)
     total = sum(f.stat().st_size for f in files)
     while files and total > CACHE_LIMIT:
         f = files.pop(0)
@@ -147,20 +184,26 @@ def _prune():
 
 
 def relay(url: str, progress=None) -> dict:
-    """服务器下载 480p 缓存后返回播放地址。"""
+    """服务器下载 480p 缓存后返回播放地址；强制校验公网地址与安全子进程防护。"""
+    try:
+        security.check_public_url(url)
+    except security.UnsafeURL as e:
+        return {"ok": False, "error": str(e)}
     if cached := cached_file(url):
         return {"ok": True, "src": cached}
     if progress:
         progress("服务器正在拉取视频（通常 10~60 秒）…")
     t = time.time()
+    cdir = _cache_dir()
     res = downloader.download([{"url": url, "platform": "Bilibili" if "bilibili.com" in url else "relay",
-                                "id": _key(url), "title": "x"}],
-                              CACHE_DIR, max_height=RELAY_HEIGHT, timeout=300)[0]
+                                "id": f"{_key(url)}_x", "title": "relay"}],
+                              cdir, max_height=RELAY_HEIGHT, timeout=300)[0]
     if not res["ok"]:
         return {"ok": False, "error": res["error"]}
     f = Path(res["file"])
-    if f.suffix != ".mp4":  # 通用解析器下载的直链可能没有扩展名
-        f.rename(f.with_suffix(".mp4"))
+    want = cdir / f"relay_{_key(url)}_x.mp4"
+    if f.resolve() != want.resolve():
+        f.replace(want)
     _prune()
     if progress:
         progress(f"拉取完成，用时 {time.time() - t:.0f}s")

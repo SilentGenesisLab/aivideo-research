@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
-    RUNS_DIR=/app/runs
+    RUNS_DIR=/app/runs REQUIRE_AUTH=1
 
 WORKDIR /app
 COPY requirements.txt .
