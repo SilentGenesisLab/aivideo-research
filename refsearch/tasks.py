@@ -26,6 +26,8 @@ _POOLS = {
     # 发现：每个任务并发起若干 yt-dlp 子进程，任务级并发 2 足够
     "discover": ThreadPoolExecutor(int(os.environ.get("DISCOVER_WORKERS", "2")),
                                    thread_name_prefix="discover"),
+    # 广告情报：每个任务要起无头浏览器（Meta / TikTok 签名），串行即可；归档也走这里，避免并发改写结果文件
+    "ads": ThreadPoolExecutor(int(os.environ.get("ADS_WORKERS", "1")), thread_name_prefix="ads"),
 }
 _tasks: dict[str, dict] = {}
 _lock = threading.Lock()
