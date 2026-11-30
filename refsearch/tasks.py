@@ -20,6 +20,8 @@ _POOLS = {
     # 下载会改写同一份 result.json，串行执行避免互相覆盖
     "download": ThreadPoolExecutor(1, thread_name_prefix="download"),
     "video-analysis": ThreadPoolExecutor(1, thread_name_prefix="video-analysis"),
+    # 独立异步多模态理解与创意指纹队列（与 CTO 负责的 video-analysis 物理隔离，互不阻塞）
+    "video-insight": ThreadPoolExecutor(config.VIDEO_INSIGHT_WORKERS, thread_name_prefix="video-insight"),
     "relay": ThreadPoolExecutor(3, thread_name_prefix="relay"),
     # 视频号下载一条 3–4 分钟，全公司每天上限 40 条；并发 2 足够，再多只是堆在 4090 队列里
     "wxv": ThreadPoolExecutor(2, thread_name_prefix="wxv"),

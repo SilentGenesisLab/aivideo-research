@@ -87,6 +87,22 @@ def init():
             client TEXT DEFAULT '',
             first_ts REAL, updated_ts REAL,
             PRIMARY KEY (run_id, canonical_url))""")
+        # Phase 3.1 多模态创意指纹持久化缓存 + 异步运行遥测事件流
+        c.execute("""CREATE TABLE IF NOT EXISTS video_insights (
+            canonical_url TEXT, model TEXT, schema_ver TEXT,
+            platform TEXT, modality TEXT, evidence_level TEXT, risk_level TEXT,
+            color_temp TEXT, lighting_key TEXT, pace TEXT,
+            primary_colors TEXT, style_tags TEXT, content_forms TEXT,
+            category_actual TEXT, compact_card TEXT, insight_json TEXT,
+            created_ts REAL, updated_ts REAL, expires_ts REAL,
+            PRIMARY KEY (canonical_url, model, schema_ver))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS video_insight_events (
+            ts REAL, day TEXT, run_id TEXT, canonical_url TEXT,
+            platform TEXT, status TEXT, modality TEXT,
+            evidence_level TEXT, risk_level TEXT,
+            fetch_ms INTEGER, infer_ms INTEGER, total_ms INTEGER,
+            prompt_tokens INTEGER, output_tokens INTEGER, thoughts_tokens INTEGER,
+            cost_usd REAL, fail_reason TEXT, client TEXT)""")
         # 老库补列
         for tbl, col in (("page_searches", "sites_dropped_filter INTEGER"),
                          ("page_searches", "sites_rate_limited INTEGER"),
@@ -109,14 +125,21 @@ def init():
         c.execute("CREATE INDEX IF NOT EXISTS idx_fbe_ts ON feedback_events(ts)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fbe_run ON feedback_events(run_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fbi_ts ON feedback_items(updated_ts)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vi_exp ON video_insights(expires_ts)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vie_ts ON video_insight_events(ts)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vie_run ON video_insight_events(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vie_day ON video_insight_events(day)")
+        now_ts = time.time()
         c.execute("DELETE FROM page_searches WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM page_search_sites WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM video_searches WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM video_search_sources WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM feedback_events WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM feedback_items WHERE updated_ts < ?", (cutoff,))
+        c.execute("DELETE FROM video_insights WHERE expires_ts < ?", (now_ts,))
+        c.execute("DELETE FROM video_insight_events WHERE ts < ?", (cutoff,))
         _inited_db = str(DB)
-        _last_prune = time.time()
+        _last_prune = now_ts
 
 
 def _ensure_init():
@@ -321,6 +344,7 @@ def video_search_health(days: int = 7) -> dict:
     return {
         "days": days, "summary": summary, "by_source": rows,
         "recent_errors": recent_errors, "feedback": feedback_summary(days),
+        "video_insight": video_insight_telemetry(days),
     }
 
 
@@ -607,6 +631,407 @@ def feedback_summary(days: int = 7) -> dict:
             "by_reason": [[REASON_LABELS.get(k, k), n] for k, n in neg_by_reason.most_common()],
             "recent_negative": neg_items,
         },
+    }
+
+
+# ---------------- 多模态创意指纹缓存、软邻域召回与运行遥测 ----------------
+def get_cached_insight(canonical_url: str, model: str, schema_ver: str) -> dict | None:
+    """按 (canonical_url, model, schema_ver) 读取未过期的持久化创意指纹。"""
+    cu = (canonical_url or "").strip()
+    if not cu:
+        return None
+    now = time.time()
+    try:
+        _ensure_init()
+        with _conn() as c:
+            row = c.execute(
+                """SELECT modality, compact_card, insight_json, updated_ts
+                   FROM video_insights
+                   WHERE canonical_url = ? AND model = ? AND schema_ver = ? AND expires_ts > ?""",
+                (cu, model, schema_ver, now),
+            ).fetchone()
+        if not row:
+            return None
+        ins = json.loads(row["insight_json"])
+        if isinstance(ins, dict) and row["compact_card"] and "compact_card" not in ins:
+            ins["compact_card"] = row["compact_card"]
+        return {
+            "modality": row["modality"] or "",
+            "compact_card": row["compact_card"] or "",
+            "insight": ins,
+            "updated_ts": row["updated_ts"],
+        }
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+
+
+def save_cached_insight(row: dict) -> None:
+    """幂等写入或更新单条视频的持久化创意指纹与结构化软召回列。"""
+    cu = (row.get("canonical_url") or "").strip()
+    if not cu:
+        return
+    now = time.time()
+    ttl_days = max(1, int(row.get("ttl_days") or config.VIDEO_INSIGHT_CACHE_TTL_DAYS or 30))
+    exp = now + ttl_days * 86400
+    ins_json = json.dumps(row.get("insight") or {}, ensure_ascii=False)
+    try:
+        _ensure_init()
+        with _lock, _conn() as c:
+            c.execute(
+                """INSERT INTO video_insights (
+                       canonical_url, model, schema_ver, platform, modality, evidence_level, risk_level,
+                       color_temp, lighting_key, pace, primary_colors, style_tags, content_forms,
+                       category_actual, compact_card, insight_json, created_ts, updated_ts, expires_ts
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(canonical_url, model, schema_ver) DO UPDATE SET
+                       platform = excluded.platform,
+                       modality = excluded.modality,
+                       evidence_level = excluded.evidence_level,
+                       risk_level = excluded.risk_level,
+                       color_temp = excluded.color_temp,
+                       lighting_key = excluded.lighting_key,
+                       pace = excluded.pace,
+                       primary_colors = excluded.primary_colors,
+                       style_tags = excluded.style_tags,
+                       content_forms = excluded.content_forms,
+                       category_actual = excluded.category_actual,
+                       compact_card = excluded.compact_card,
+                       insight_json = excluded.insight_json,
+                       updated_ts = excluded.updated_ts,
+                       expires_ts = excluded.expires_ts""",
+                (
+                    cu,
+                    str(row.get("model") or config.GEMINI_MODEL),
+                    str(row.get("schema_ver") or "v1.1"),
+                    str(row.get("platform") or ""),
+                    str(row.get("modality") or ""),
+                    str(row.get("evidence_level") or ""),
+                    str(row.get("risk_level") or ""),
+                    str(row.get("color_temp") or ""),
+                    str(row.get("lighting_key") or ""),
+                    str(row.get("pace") or ""),
+                    str(row.get("primary_colors") or ""),
+                    str(row.get("style_tags") or ""),
+                    str(row.get("content_forms") or ""),
+                    str(row.get("category_actual") or ""),
+                    str(row.get("compact_card") or ""),
+                    ins_json,
+                    now,
+                    now,
+                    exp,
+                ),
+            )
+    except Exception as e:
+        print(f"[stats] save_cached_insight 写入失败：{e}", file=sys.stderr)
+
+
+def log_insight_event(ev: dict) -> None:
+    """记录单条视频的多模态分析遥测事件（含缓存命中、API调用、受限跳过、预算熔断、失败原因与拆分耗时）。"""
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    who = str(ev.get("client") or "").strip() or WEB
+    try:
+        _ensure_init()
+        with _lock, _conn() as c:
+            c.execute(
+                """INSERT INTO video_insight_events (
+                       ts, day, run_id, canonical_url, platform, status, modality,
+                       evidence_level, risk_level, fetch_ms, infer_ms, total_ms,
+                       prompt_tokens, output_tokens, thoughts_tokens, cost_usd, fail_reason, client
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    now,
+                    day,
+                    str(ev.get("run_id") or ""),
+                    str(ev.get("canonical_url") or ""),
+                    str(ev.get("platform") or ""),
+                    str(ev.get("status") or ""),
+                    str(ev.get("modality") or ""),
+                    str(ev.get("evidence_level") or ""),
+                    str(ev.get("risk_level") or ""),
+                    int(ev.get("fetch_ms") or 0),
+                    int(ev.get("infer_ms") or 0),
+                    int(ev.get("total_ms") or 0),
+                    int(ev.get("prompt_tokens") or 0),
+                    int(ev.get("output_tokens") or 0),
+                    int(ev.get("thoughts_tokens") or 0),
+                    float(ev.get("cost_usd") or 0.0),
+                    str(ev.get("fail_reason") or "")[:120],
+                    who,
+                ),
+            )
+    except Exception as e:
+        print(f"[stats] log_insight_event 写入失败：{e}", file=sys.stderr)
+
+
+def insight_spent_today(day: str | None = None) -> float:
+    """查询当日多模态分析已实际产生的 API 费用（美元）。"""
+    target_day = day or time.strftime("%Y-%m-%d", time.localtime())
+    try:
+        _ensure_init()
+        with _conn() as c:
+            val = c.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM video_insight_events WHERE day = ?",
+                (target_day,),
+            ).fetchone()[0]
+        return float(val or 0.0)
+    except sqlite3.Error:
+        return 0.0
+
+
+def insight_spent_for_run(run_id: str) -> float:
+    """查询某次检索关联的多模态分析累计实际消耗（美元）。"""
+    rid = (run_id or "").strip()
+    if not rid:
+        return 0.0
+    try:
+        _ensure_init()
+        with _conn() as c:
+            val = c.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM video_insight_events WHERE run_id = ?",
+                (rid,),
+            ).fetchone()[0]
+        return float(val or 0.0)
+    except sqlite3.Error:
+        return 0.0
+
+
+def recall_insights_soft(
+    *,
+    color_temp: str = "",
+    lighting_key: str = "",
+    pace: str = "",
+    primary_colors: list[str] | None = None,
+    style_tags: list[str] | None = None,
+    content_forms: list[str] | None = None,
+    exclude_high_risk: bool = True,
+    exclude_urls: set[str] | list[str] | None = None,
+    model: str | None = None,
+    schema_ver: str = "v1.1",
+    limit: int = 30,
+) -> list[dict]:
+    """面向跨会话创意资产池的软邻域预召回（修复独立验收问题 1 & 7）：
+    严禁对色温/明暗/节奏做 SQL 等值硬截断（避免丢失 20%~33% 标为 neutral/mid/medium 的临界高价值素材），
+    采用邻域加分（如 cool 查询对 cool +2.0、neutral +1.0；high 查询对 high +1.5、mid +0.75）排序输出候选集。
+    """
+    _ensure_init()
+    now = time.time()
+    use_model = model or config.GEMINI_MODEL
+    excl = {canonical(u) for u in (exclude_urls or []) if u}
+    sql = """SELECT canonical_url, platform, modality, evidence_level, risk_level,
+                    color_temp, lighting_key, pace, primary_colors, style_tags, content_forms,
+                    category_actual, compact_card, insight_json, updated_ts
+             FROM video_insights
+             WHERE expires_ts > ? AND model = ? AND schema_ver = ?"""
+    args: list = [now, use_model, schema_ver]
+    if exclude_high_risk:
+        sql += " AND risk_level != 'high_risk_warn'"
+
+    with _conn() as c:
+        rows = c.execute(sql, args).fetchall()
+
+    want_colors = {x.strip() for x in (primary_colors or []) if x and x.strip()}
+    want_styles = {x.strip() for x in (style_tags or []) if x and x.strip()}
+    want_forms = {x.strip() for x in (content_forms or []) if x and x.strip()}
+
+    scored: list[tuple[float, float, dict]] = []
+    for r in rows:
+        cu = r["canonical_url"]
+        if cu in excl:
+            continue
+        sc = 0.0
+        rt = r["color_temp"] or ""
+        if color_temp:
+            if rt == color_temp:
+                sc += 2.0
+            elif rt == "neutral" or color_temp == "neutral":
+                sc += 1.0
+
+        rk = r["lighting_key"] or ""
+        if lighting_key:
+            if rk == lighting_key:
+                sc += 1.5
+            elif rk == "mid" or lighting_key == "mid":
+                sc += 0.75
+
+        rp = r["pace"] or ""
+        if pace and pace != "unverified":
+            if rp == pace:
+                sc += 1.5
+            elif rp in ("medium", "unverified") or pace == "medium":
+                sc += 0.75
+
+        if want_colors:
+            row_cols = {x for x in (r["primary_colors"] or "").split(",") if x}
+            sc += 1.2 * len(want_colors & row_cols)
+        if want_styles:
+            row_st = {x for x in (r["style_tags"] or "").split(",") if x}
+            sc += 1.5 * len(want_styles & row_st)
+        if want_forms:
+            row_fm = {x for x in (r["content_forms"] or "").split(",") if x}
+            sc += 1.0 * len(want_forms & row_fm)
+
+        try:
+            ins = json.loads(r["insight_json"]) if r["insight_json"] else {}
+        except ValueError:
+            ins = {}
+        scored.append((
+            round(sc, 3),
+            float(r["updated_ts"] or 0.0),
+            {
+                "id": cu,
+                "canonical_url": cu,
+                "url": cu,
+                "platform": r["platform"] or "",
+                "modality": r["modality"] or "",
+                "evidence_level": r["evidence_level"] or "",
+                "risk_level": r["risk_level"] or "",
+                "compact_card": r["compact_card"] or "",
+                "insight": ins,
+                "soft_score": round(sc, 3),
+            },
+        ))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:max(1, limit)]]
+
+
+def video_insight_telemetry(days: int = 7) -> dict:
+    """汇总异步多模态视频理解与创意指纹缓存的真实运行遥测（不预设固定缓存命中率假设）。"""
+    _ensure_init()
+    now = time.time()
+    since = now - days * 86400
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+
+    with _conn() as c:
+        evs = [dict(r) for r in c.execute(
+            "SELECT * FROM video_insight_events WHERE ts >= ? ORDER BY ts DESC", (since,)
+        ).fetchall()]
+        alive_cache = c.execute(
+            "SELECT COUNT(*) FROM video_insights WHERE expires_ts > ?", (now,)
+        ).fetchone()[0]
+        today_cost = c.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM video_insight_events WHERE day = ?", (today,)
+        ).fetchone()[0]
+
+    runs_set = {e["run_id"] for e in evs if e.get("run_id")}
+    st_cnt = Counter(e["status"] for e in evs)
+    api_evs = [e for e in evs if e["status"] == "api_ok"]
+    hit_evs = [e for e in evs if e["status"] == "cache_hit"]
+    total_ev = len(evs)
+    api_n = st_cnt.get("api_ok", 0)
+    hit_n = st_cnt.get("cache_hit", 0)
+    skip_n = st_cnt.get("unverified_skip", 0)
+    b_skip_n = st_cnt.get("budget_skip", 0)
+    err_n = st_cnt.get("error", 0)
+
+    verified_n = sum(1 for e in evs if e.get("evidence_level") in ("full_multimodal", "stills_storyboard"))
+    cover_n = sum(1 for e in evs if e.get("evidence_level") == "cover_only")
+    eligible_fetch = max(0, total_ev - b_skip_n)
+
+    # 双分母透明披露：
+    # 1) empirical_cache_hit_rate = cache_hits / (cache_hits + api_ok)：可解析请求中的真实缓存复用率
+    # 2) overall_cache_share = cache_hits / total_events：含不可拉流跳过在内的全量候选缓存占比
+    denom_lookup = hit_n + api_n
+    emp_hit_rate = round(hit_n / denom_lookup, 4) if denom_lookup > 0 else None
+    overall_hit_share = round(hit_n / total_ev, 4) if total_ev > 0 else None
+
+    # 视频获取覆盖率：可核验画面（视频/故事板）占未触发预算熔断候选的比例，同时给全量原始比例
+    acq_cov_rate = round(verified_n / eligible_fetch, 4) if eligible_fetch > 0 else None
+    raw_ver_rate = round(verified_n / total_ev, 4) if total_ev > 0 else None
+
+    total_cost = round(sum(float(e.get("cost_usd") or 0.0) for e in evs), 6)
+    p_tok = sum(int(e.get("prompt_tokens") or 0) for e in evs)
+    o_tok = sum(int(e.get("output_tokens") or 0) for e in evs)
+    th_tok = sum(int(e.get("thoughts_tokens") or 0) for e in evs)
+
+    def _p90(vals: list[int]) -> int:
+        if not vals:
+            return 0
+        s = sorted(vals)
+        idx = min(len(s) - 1, max(0, int(round(0.9 * (len(s) - 1)))))
+        return int(s[idx])
+
+    api_tot_ms = [int(e.get("total_ms") or 0) for e in api_evs]
+    avg_fetch_ms = int(round(sum(int(e.get("fetch_ms") or 0) for e in api_evs) / api_n)) if api_n else 0
+    avg_infer_ms = int(round(sum(int(e.get("infer_ms") or 0) for e in api_evs) / api_n)) if api_n else 0
+    avg_total_ms = int(round(sum(api_tot_ms) / api_n)) if api_n else 0
+    p90_total_ms = _p90(api_tot_ms)
+    hit_avg_ms = int(round(sum(int(e.get("total_ms") or 0) for e in hit_evs) / hit_n)) if hit_n else 0
+
+    mod_grp: dict[str, list[dict]] = defaultdict(list)
+    for e in evs:
+        mod_grp[e.get("modality") or "unknown"].append(e)
+    by_modality = []
+    for mod, items in sorted(mod_grp.items(), key=lambda kv: len(kv[1]), reverse=True):
+        api_sub = [x for x in items if x["status"] == "api_ok"]
+        by_modality.append({
+            "modality": mod,
+            "count": len(items),
+            "api_calls": len(api_sub),
+            "cache_hits": sum(1 for x in items if x["status"] == "cache_hit"),
+            "avg_fetch_ms": int(round(sum(int(x.get("fetch_ms") or 0) for x in api_sub) / len(api_sub))) if api_sub else 0,
+            "avg_infer_ms": int(round(sum(int(x.get("infer_ms") or 0) for x in api_sub) / len(api_sub))) if api_sub else 0,
+            "avg_total_ms": int(round(sum(int(x.get("total_ms") or 0) for x in api_sub) / len(api_sub))) if api_sub else 0,
+            "cost_usd": round(sum(float(x.get("cost_usd") or 0.0) for x in items), 6),
+        })
+
+    pf_grp: dict[str, list[dict]] = defaultdict(list)
+    for e in evs:
+        pf_grp[e.get("platform") or "未知"].append(e)
+    by_platform = []
+    for pf, items in sorted(pf_grp.items(), key=lambda kv: len(kv[1]), reverse=True):
+        ver = sum(1 for x in items if x.get("evidence_level") in ("full_multimodal", "stills_storyboard"))
+        elig = max(0, len(items) - sum(1 for x in items if x["status"] == "budget_skip"))
+        by_platform.append({
+            "platform": pf,
+            "total": len(items),
+            "verified": ver,
+            "cache_hits": sum(1 for x in items if x["status"] == "cache_hit"),
+            "skipped": sum(1 for x in items if x["status"] in ("unverified_skip", "budget_skip")),
+            "errors": sum(1 for x in items if x["status"] == "error"),
+            "coverage_rate": round(ver / elig, 4) if elig > 0 else None,
+        })
+
+    fail_cnt = Counter(e["fail_reason"] for e in evs if e.get("fail_reason"))
+    risk_cnt = Counter(e["risk_level"] for e in evs if e.get("risk_level"))
+
+    return {
+        "days": days,
+        "mode": config.VIDEO_INSIGHT_MODE,
+        "model": config.GEMINI_MODEL,
+        "run_budget_usd": config.VIDEO_INSIGHT_RUN_BUDGET_USD,
+        "daily_budget_usd": config.VIDEO_INSIGHT_DAILY_BUDGET_USD,
+        "cached_fingerprints_alive": int(alive_cache or 0),
+        "runs_analyzed": len(runs_set),
+        "total_events": total_ev,
+        "api_ok": api_n,
+        "cache_hits": hit_n,
+        "verified_candidates": verified_n,
+        "cover_only_candidates": cover_n,
+        "unverified_skips": skip_n,
+        "budget_skips": b_skip_n,
+        "errors": err_n,
+        "empirical_cache_hit_rate": emp_hit_rate,
+        "overall_cache_share": overall_hit_share,
+        "acquisition_coverage_rate": acq_cov_rate,
+        "raw_verified_rate": raw_ver_rate,
+        "total_cost_usd": total_cost,
+        "today_cost_usd": round(float(today_cost or 0.0), 6),
+        "avg_run_cost_usd": round(total_cost / len(runs_set), 6) if runs_set else 0.0,
+        "avg_api_call_cost_usd": round(total_cost / api_n, 6) if api_n else 0.0,
+        "tokens": {"prompt": p_tok, "output": o_tok, "thoughts": th_tok},
+        "latency": {
+            "avg_fetch_ms": avg_fetch_ms,
+            "avg_infer_ms": avg_infer_ms,
+            "avg_total_ms": avg_total_ms,
+            "p90_total_ms": p90_total_ms,
+            "cache_hit_avg_ms": hit_avg_ms,
+        },
+        "by_modality": by_modality,
+        "by_platform": by_platform,
+        "by_fail_reason": fail_cnt.most_common(12),
+        "by_risk_level": risk_cnt.most_common(),
     }
 
 

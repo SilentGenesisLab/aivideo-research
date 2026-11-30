@@ -84,6 +84,24 @@
     .fbtn.pos { background:#173326; } .fbtn.neg { background:#3a1d1d; }
   }
   .rtag { font-size:11px; padding:1px 4px; border-radius:6px; max-width:118px; }
+  /* Phase 3.1 受控多模态辅助参考与软风险提示（默认 shadow 不渲染，仅 assist 或 ?insight=1 启用） */
+  .vinsight { border-top:1px dashed var(--line); padding-top:6px; margin-top:2px; display:flex; flex-direction:column; gap:4px; font-size:12px; }
+  .ichips { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+  .ibadge { display:inline-block; padding:0 6px; border-radius:8px; font-size:11px; line-height:1.6; border:1px solid var(--line); color:var(--muted); background:var(--bg); }
+  .ibadge.ok { background:#e8f7ee; border-color:#bbf7d0; color:var(--ok); }
+  .ibadge.grid { background:var(--accent-soft); border-color:#bfdbfe; color:var(--accent); }
+  .ibadge.warn { background:#fffbeb; border-color:#fde68a; color:#b45309; }
+  .ibadge.high { background:#fdecec; border-color:#fecaca; color:var(--bad); }
+  .itag { display:inline-block; padding:0 6px; border-radius:6px; font-size:11px; background:var(--bg); color:var(--text); }
+  .imom { color:var(--text); font-size:11.5px; line-height:1.45; }
+  .imom b { color:var(--muted); font-weight:500; }
+  .iai { color:var(--muted); font-size:11px; font-style:italic; line-height:1.4; }
+  @media (prefers-color-scheme: dark) {
+    .ibadge.ok { background:#173326; border-color:#14532d; }
+    .ibadge.grid { background:#1f2a40; border-color:#1e3a8a; }
+    .ibadge.warn { background:#3a2a10; border-color:#78350f; color:#fbbf24; }
+    .ibadge.high { background:#3a1d1d; border-color:#7f1d1d; }
+  }
   table { width:100%; border-collapse:collapse; } td, th { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-weight:500; } td a { color:var(--accent); word-break:break-all; }
   .bar { position:sticky; bottom:12px; display:flex; gap:10px; align-items:center; justify-content:flex-end;
@@ -531,7 +549,7 @@ async function refreshTasks() {
   $("#taskstat").textContent = active.length ? `· ${active.length} 个进行中/排队中` : "";
   $("#tasks").innerHTML = list.length ? list.slice(0, 30).map(t => `
     <div class="task"><span class="st ${t.status}">${ST[t.status] || t.status}${t.status === "queued" && t.ahead ? `（前面 ${t.ahead} 个）` : ""}</span>
-      <div style="min-width:0"><div>${t.kind === "download" ? "⬇ " : ""}${esc(t.title)} <span class="m">· ${esc(t.created.slice(5, 16))}</span></div>
+      <div style="min-width:0"><div>${t.kind === "download" ? "⬇ " : t.kind === "video-insight" ? "🔍 " : ""}${esc(t.title)} <span class="m">· ${esc(t.created.slice(5, 16))}</span></div>
         <div class="m" title="${esc(t.error || t.last)}">${esc(t.status === "error" ? t.error : t.status === "running" && t.stage ? `${t.stage} · ${t.pct}%` : t.last || (t.status === "queued" ? "等待空闲…" : ""))}</div>
         ${t.status === "running" && t.kind === "search" ? `<div class="pbar"><i style="width:${+t.pct || 0}%"></i></div>` : ""}</div>
       <div>${t.run_id && t.status === "done" ? `<button class="ghost" data-view="${esc(t.run_id)}">查看结果</button>`
@@ -555,6 +573,9 @@ async function refreshTasks() {
       if (t.id === live.id) continue;  // 正在跟踪的任务由 watch() 处理
       if (t.kind === "download" && t.status === "done" && current && current.run_id === t.run_id) {
         await viewRun(t.run_id, false);
+      } else if (t.kind === "video-insight" && t.status === "done" && current && current.run_id === t.run_id
+                 && (current.insight_ui_enabled || new URLSearchParams(location.search).get("insight") === "1")) {
+        await viewRun(t.run_id, false, true);
       }
     }
   }
@@ -683,13 +704,42 @@ function sendFeedback(payload) {
   }).catch(() => {});
 }
 
+function renderInsightBlock(ins) {
+  if (!ins || typeof ins !== "object") return "";
+  const ev = ins.evidence_level || "metadata_unwatched";
+  const evCls = ev === "full_multimodal" ? "ok" : ev === "stills_storyboard" ? "grid" : "";
+  const evText = ins.evidence_badge || (ev === "full_multimodal" ? "已核验视频画面" : ev === "stills_storyboard" ? "已核验关键帧拼图（无音轨）" : ev === "cover_only" ? "仅封面弱核验" : "未解析正片");
+  const rCls = ins.risk_level === "high_risk_warn" ? "high" : "warn";
+  const rPrefix = ins.risk_level === "high_risk_warn" ? "⚠ " : "提示：";
+  const riskHtml = (ins.risk_badges || []).map(b => `<span class="ibadge ${rCls}">${rPrefix}${esc(b)}</span>`).join("");
+  const stylesHtml = ev !== "metadata_unwatched"
+    ? (ins.style_labels_zh || []).slice(0, 5).map(s => `<span class="itag">${esc(s)}</span>`).join("")
+    : "";
+  const hasMoments = (ev === "full_multimodal" || ev === "stills_storyboard") && Array.isArray(ins.verified_moments) && ins.verified_moments.length > 0;
+  const momHtml = hasMoments
+    ? `<div class="imom"><b>核验节点：</b>${ins.verified_moments.slice(0, 3).map(m => `[${esc(m.t)}] ${esc(m.label)}`).join(" · ")}</div>`
+    : "";
+  const audioHtml = (ev === "full_multimodal" && ins.ai_audio_note)
+    ? `<div class="iai">AI视听解读（待人工核实）：${esc(ins.ai_audio_note)}</div>`
+    : "";
+  return `<div class="vinsight"><div class="ichips"><span class="ibadge ${evCls}">${esc(evText)}</span>${riskHtml}${stylesHtml}</div>${momHtml}${audioHtml}</div>`;
+}
+
 function render(res) {
   const isLive = !!res.progress;  // 中间结果：没有下载、筛选栏和参考平台抓取
   current = isLive ? null : res;
   const p = res.analysis.product, s = res.stats;
   const dl = Object.fromEntries((res.downloads || []).map(d => [d.url, d]));
   const ufb = res.user_feedback || {};
-  let h = `<div class="graytip"><b>候选池，需人工看片：</b>当前系统处于内部灰度阶段，评分与参考点仅基于标题、频道、时长、简介等文本元数据生成（未解析视频画面与音轨），无法自动识别标题货不对板或画面水印。用于拉片拆解或复刻前<b>请务必点开看片核实</b>，欢迎在卡片下方标记「可参考 / 错配」。</div>`;
+  const showInsight = !isLive && res.insight_mode !== "off" && (!!res.insight_ui_enabled || new URLSearchParams(location.search).get("insight") === "1");
+  const vInsights = showInsight ? (res.video_insights || {}) : {};
+  const insSum = showInsight ? (res.insight_summary || null) : null;
+  let h = `<div class="graytip"><b>候选池，需人工看片：</b>当前系统处于内部灰度阶段，主推荐排序仅基于文本元数据生成（不自动剔除候选）。${
+    showInsight
+      ? `已开启<b>受控多模态辅助参考</b>${insSum ? `（已核验画面 ${insSum.verified_count || 0}/${insSum.selected_count || 0} 条 · 风险软提示 ${insSum.warn_count || 0} 条）` : "（尚无该批次核验缓存）"}，画面事实节点与 AI 视听解读已分层标注，用于复刻前<b>仍须点开看片核实</b>。${
+          !isLive ? ` <button type="button" class="linkbtn" id="runinsightbtn">触发/刷新视频核验</button>` : ""}`
+      : `用于拉片拆解或复刻前<b>请务必点开看片核实</b>，欢迎在卡片下方标记「可参考 / 错配」。`
+  }</div>`;
   h += `<div class="card"><h3 style="margin-top:0">产品画像${isLive ? `<span class="live">检索中 ${res.progress.pct}%</span>` : ""} <span class="note">· ${esc(res.created || "")}${res.brief ? " · " + esc(res.brief) : ""}</span></h3><div class="profile">
     <div><b>品牌</b>${esc(p.brand)}</div><div><b>产品</b>${esc(p.name)}</div>
     <div><b>品类</b>${esc(p.category)}</div><div><b>调性</b>${esc(p.tone)}</div>
@@ -731,6 +781,7 @@ function render(res) {
         <div class="vb"><a class="vt" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${pa}>${esc(v.title)}</a>
           <div class="meta">${esc(v.channel)} · 播放 ${fmtViews(v.views)}${v.published ? " · " + esc(v.published) : ""}</div>
           ${v.reference ? `<div class="ref">${esc(v.reference)}</div>` : ""}
+          ${showInsight && vInsights[v.url] ? renderInsightBlock(vInsights[v.url]) : ""}
           <div class="pick">${isLive ? `<span></span>` : `<label><input type="checkbox" class="sel" value="${esc(v.url)}"> 选择下载</label>
             <span class="fbar" data-fb-url="${esc(v.url)}">
               <button type="button" class="fbtn ${rating === 1 ? "pos" : ""}" data-rate="1" title="标记为可参考样本">👍 可参考</button>
@@ -768,6 +819,21 @@ function render(res) {
     updSel();
   });
   bindCardFeedback();
+  if ($("#runinsightbtn")) {
+    $("#runinsightbtn").onclick = async e => {
+      e.target.disabled = true;
+      try {
+        const r = await fetch(`/api/runs/${encodeURIComponent(res.run_id)}/insights`, {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.detail || "触发失败");
+        $("#log").textContent = "已提交异步视频核验任务，完成后将自动刷新辅助标签。";
+        refreshTasks();
+      } catch (err) {
+        alert(err.message);
+        e.target.disabled = false;
+      }
+    };
+  }
   updSel();
   if (!isLive) res.platform_links.forEach((pl, i) => pl.direct && loadPlatform(pl, $("#pf" + i)));
 }

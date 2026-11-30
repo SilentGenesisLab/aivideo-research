@@ -27,7 +27,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from refsearch import (config, edge, filters as flt, inbox, pipeline, platforms, player, resolve, searchers,
+from refsearch import (config, edge, filters as flt, inbox, insight, pipeline, platforms, player, resolve, searchers,
                        security, stats, tasks, webgrab)
 from refsearch import discover, downloader
 from refsearch.searchers import SOURCES
@@ -165,7 +165,7 @@ class ResolvedVideo(BaseModel):
 
 class Task(BaseModel):
     task_id: str
-    type: Literal["search", "download", "relay", "video-analysis", "wxv", "discover"]
+    type: Literal["search", "download", "relay", "video-analysis", "video-insight", "wxv", "discover"]
     status: Literal["queued", "running", "succeeded", "failed"]
     title: str
     queue_position: int = Field(description="排队中时，前面还有几个同类任务")
@@ -217,6 +217,7 @@ class Video(BaseModel):
     reason: str
     embed_url: str | None = Field(description="可直接放进 iframe 的官方播放器地址；null 时调用 /play 解析")
     download: Download | None
+    insight: dict | None = Field(None, description="多模态创意指纹与风险软提示（仅 VIDEO_INSIGHT_MODE=assist 受控启用时返回）")
 
 
 class Dimension(BaseModel):
@@ -335,9 +336,12 @@ def run_out(r: dict, base: str, include_fallback: bool = False) -> dict:
         dl[cd["url"]] = cd
         dl_canon.setdefault(searchers.canonical(cd["url"]), cd)
 
+    v_insights = (r.get("video_insights") or {}) if config.VIDEO_INSIGHT_MODE == "assist" else {}
+
     def video(v):
         d = dl.get(v["url"]) or dl_canon.get(searchers.canonical(v["url"]))
         fb = bool(v.get("rank_fallback"))
+        ins = v_insights.get(v["url"]) or v_insights.get(searchers.canonical(v["url"])) if v_insights else None
         return {**{k: v.get(k) for k in ("platform", "url", "title", "channel", "duration", "views",
                                           "thumbnail", "published", "is_ad", "reason")},
                 "score": None if fb else (v.get("score") if v.get("score") is not None else 0),
@@ -347,7 +351,8 @@ def run_out(r: dict, base: str, include_fallback: bool = False) -> dict:
                 "embed_url": player.embed_url(v["url"]),
                 "download": None if not d else {
                     "ok": d["ok"], "size_mb": d.get("size_mb", 0), "error": d.get("error"),
-                    "file_url": _file(base, rid, d["file"]) if d.get("ok") and d.get("file") else None}}
+                    "file_url": _file(base, rid, d["file"]) if d.get("ok") and d.get("file") else None},
+                "insight": ins}
 
     dimensions = []
     for g in r["groups"]:
@@ -462,6 +467,7 @@ def _search_job(spec: dict) -> str:
                                   extra={"client": who, "external_id": ext_id}, query=query, query_type=qtype, **spec["opts"])
         if image and spec.get("cleanup"):
             image.unlink(missing_ok=True)
+        insight.enqueue_run_insights(res["run_id"], title=spec["title"], client=who)
         return res
 
     return tasks.submit("search", spec["title"], work,

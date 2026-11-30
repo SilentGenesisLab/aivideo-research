@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from starlette.middleware.gzip import GZipMiddleware
 
 import api_v1
-from refsearch import auth, config, downloader, filters, images, pipeline, platforms, player, security, stats, tasks
+from refsearch import auth, config, downloader, filters, images, insight, pipeline, platforms, player, security, stats, tasks
 from refsearch.searchers import SOURCES
 
 app = FastAPI(title="参考视频检索", docs_url=None, redoc_url=None, openapi_url=None)  # 对外文档见 /api/v1/docs
@@ -297,6 +297,11 @@ def admin_source_health(days: int = 7):
     return stats.video_search_health(min(max(days, 1), 90))
 
 
+@app.get("/api/admin/video-insights")
+def admin_video_insights(days: int = 7):
+    return stats.video_insight_telemetry(min(max(days, 1), 90))
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True}
@@ -340,9 +345,33 @@ def run_detail(run_id: str):
     try:
         res = pipeline.load_web(run_id)
         res["user_feedback"] = stats.get_run_feedback(run_id, res)
+        res["insight_mode"] = config.VIDEO_INSIGHT_MODE
+        res["insight_ui_enabled"] = config.VIDEO_INSIGHT_MODE == "assist"
         return res
     except (FileNotFoundError, ValueError):
         raise HTTPException(404, "找不到该次检索")
+
+
+class InsightRunReq(BaseModel):
+    max_items: int | None = None
+    budget_usd: float | None = None
+
+
+@app.post("/api/runs/{run_id}/insights")
+def trigger_run_insights(run_id: str, req: InsightRunReq | None = None):
+    try:
+        res = pipeline.load_web(run_id)
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(404, "找不到该次检索")
+    if not config.GEMINI_API_KEY:
+        raise HTTPException(503, "未配置 GEMINI_API_KEY，无法启动多模态视频理解")
+    max_it = min(max(req.max_items, 1), 50) if (req and req.max_items is not None) else None
+    bud = max(0.0, min(req.budget_usd, 5.0)) if (req and req.budget_usd is not None) else None
+    title = (res.get("analysis", {}).get("product", {}).get("name") or res.get("query") or run_id)[:28]
+    jid = insight.enqueue_run_insights(run_id, title=title, max_items=max_it, budget_usd=bud, force=True)
+    if not jid:
+        raise HTTPException(409, "该次检索的视频理解任务已在队列或执行中")
+    return {"job_id": jid}
 
 
 class RerunReq(BaseModel):
@@ -368,6 +397,7 @@ def _search_job(spec: dict) -> str:
                                   progress=progress, query=query, query_type=qtype, **spec["opts"])
         if image and spec.get("cleanup"):  # 上传的临时图只在成功后删；失败时留着，供“重试”使用
             image.unlink(missing_ok=True)
+        insight.enqueue_run_insights(res["run_id"], title=spec["title"])
         return res
 
     return tasks.submit("search", spec["title"], work, dict(spec["meta"]), retry={**spec, "handler": "web_search"})
