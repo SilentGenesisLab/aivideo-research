@@ -270,9 +270,11 @@ class TestPhase3AProChannels(unittest.TestCase):
         self.assertTrue(p_local.get("local"))
         self.assertTrue(p_local["src"].startswith("/runs/_cache/"))
 
-    def test_on_demand_channels_never_bypass_hard_duration_constraint(self):
-        """验证：即使按需显式启用 digitaling / stash_motion / adsoftheworld，任何硬时长约束下 duration=None 均不得穿透。"""
-        # Brief 声明 60 秒以内 / 15~60秒 / 300秒以内，或显式传 max_duration=60 / min_duration=15
+    def test_on_demand_channels_never_bypass_hard_duration_while_preserving_ad_libraries(self):
+        """验证：
+        1. 新增/改造专业渠道（xinpianchang / digitaling / stash_motion / adsoftheworld）在任何硬时长约束下 duration=None 一律拦截；
+        2. 既有投放侧广告库（Meta 广告库 / Google广告透明度）因上游天然无秒数，在硬时长约束下保持兼容不被 pre_filter 误清空；
+        3. 兼容放行的未知时长条目绝不得视为已满足硬时长要求——代码层确定性封顶 score<=7 并强制标注「（时长未知，需看片确认）」。"""
         cases = [
             filters.apply_brief_duration(filters.default_filters(), "60秒以内的冷萃咖啡TVC", max_duration=300),
             filters.apply_brief_duration(filters.default_filters(), "15~60秒吹风机产品片", max_duration=300),
@@ -280,20 +282,27 @@ class TestPhase3AProChannels(unittest.TestCase):
             filters.apply_brief_duration(filters.default_filters(), "", max_duration=45),
             filters.apply_brief_duration(filters.normalize({"min_duration": 15, "max_duration": 300}), "", max_duration=300),
         ]
-        unknown_dur_samples = [
+        pro_unknown_samples = [
             {"platform": "数英", "source": "digitaling", "title": "三顿半案例", "duration": None, "url": "https://www.digitaling.com/projects/1.html"},
             {"platform": "YouTube", "source": "stash_motion", "title": "Stash Embedded YT", "duration": None, "url": "https://www.youtube.com/watch?v=AbCdEfGhIjK"},
             {"platform": "Ads of the World", "source": "adsoftheworld", "title": "AOTW YT", "duration": None, "url": "https://www.youtube.com/watch?v=ZyXwVuTsRqP"},
             {"platform": "新片场", "source": "xinpianchang", "title": "无时长导演版", "duration": None, "url": "https://www.xinpianchang.com/a11898328"},
         ]
+        ad_lib_samples = [
+            {"platform": "Meta 广告库", "source": "meta_ads", "title": "Saturnbird Active Ad", "duration": None, "url": "https://www.facebook.com/ads/library/?id=123"},
+            {"platform": "Google广告透明度", "source": "gads", "title": "Saturnbird Google Ad", "duration": None, "url": "https://adstransparency.google.com/advertiser/AR1"},
+        ]
         for f in cases:
             self.assertTrue(filters.has_hard_duration(f), f)
-            for sample in unknown_dur_samples:
+            for sample in pro_unknown_samples:
                 self.assertEqual(filters.pre_filter(sample, f, f["max_duration"] or 300), "duration")
-            # 有明确合法时长（如 32s 新片场 / 42s Stash Vimeo）的候选正常通过
-            self.assertIsNone(filters.pre_filter({"title": "潮汕32s", "duration": 32}, f, f["max_duration"] or 300))
+            for ad_item in ad_lib_samples:
+                self.assertIsNone(filters.pre_filter(ad_item, f, f["max_duration"] or 300))
+            self.assertIsNone(filters.pre_filter({"title": "潮汕32s", "duration": 32, "source": "xinpianchang"}, f, f["max_duration"] or 300))
 
-        # 端到端 run_search 验证：显式启用 digitaling + stash_motion + xinpianchang 且 Brief 要求“60秒以内”时，无时长与超长条目 0 入选
+        # 端到端 run_search 验证：同时启用专业渠道与投放广告库且 Brief 要求“60秒以内”时：
+        # - 专业渠道的超时/无时长条目 100% 被拦截；
+        # - Meta / Google 投放广告库条目保留入选，但即使 LLM 误给 9 分且漏写提示，代码层仍强制压回 <=7 分并补注「（时长未知，需看片确认）」
         fake_analysis = {
             "product": {"brand": "三顿半（Saturnbird）", "name": "冷萃咖啡", "category": "咖啡", "competitors": ["永璞"],
                         "search_zh": "咖啡", "search_en": "coffee"},
@@ -304,28 +313,43 @@ class TestPhase3AProChannels(unittest.TestCase):
         xpc_long = searchers._video("新片场", "a2", "https://www.xinpianchang.com/a100002", "三顿半131秒纪录片", "导演B", 131, 1000, "https://oss-xpc0.xpccdn.com/2.jpg")
         dig_nodur = searchers._video("数英", "88", "https://www.digitaling.com/projects/88.html", "三顿半无时长案例", "", None, None, "https://file.digitaling.com/88.jpg", "含视频")
         stash_vimeo_ok = searchers._video("Vimeo", "99999999", "https://vimeo.com/99999999", "Saturnbird 45s Spot", "Buck", 45, None, "https://i.vimeocdn.com/1.jpg")
-        stash_yt_nodur = searchers._video("YouTube", "AbCdEfGhIjK", "https://www.youtube.com/watch?v=AbCdEfGhIjK", "Coffee BTS", "Stash", None, None, "https://i.ytimg.com/vi/AbCdEfGhIjK/hqdefault.jpg")
+        stash_yt_nodur = searchers._video("YouTube", "AbCdEfGhIjK", "https://www.youtube.com/watch?v=AbCdEfGhIjK", "Saturnbird BTS", "Stash", None, None, "https://i.ytimg.com/vi/AbCdEfGhIjK/hqdefault.jpg")
+        meta_ad = searchers._video("Meta 广告库", "m1", "https://cdn.fbsbx.com/saturnbird_ad.mp4", "Saturnbird US Active Ad", "Saturnbird", None, None, "", "在投广告")
+        gads_ad = searchers._video("Google广告透明度", "g1", "https://adstransparency.google.com/cr1", "Saturnbird Search Video Ad", "Saturnbird", None, None, "", "在投广告")
 
         fake_searchers = {
             "xinpianchang": (lambda q, lim=8: [dict(xpc_ok), dict(xpc_long)], ("zh",)),
             "digitaling": (lambda q, lim=8: [dict(dig_nodur)], ("zh",)),
             "stash_motion": (lambda q, lim=8: [dict(stash_vimeo_ok), dict(stash_yt_nodur)], ("en",)),
+            "meta_ads": (lambda q, lim=8: [dict(meta_ad)], ("en",)),
+            "gads": (lambda q, lim=8: [dict(gads_ad)], ("en",)),
         }
 
         def fake_rank(analysis, dim, cands, **kw):
-            return [{**c, "score": 9, "rank_fallback": False, "is_ad": True, "vtype": "tvc", "reference": "实拍参考", "reason": "ok"} for c in cands]
+            return [{**c, "score": 9, "rank_fallback": False, "is_ad": True, "vtype": "tvc", "reference": "冷萃即溶卖点展示", "reason": "ok"} for c in cands]
 
         with mock.patch.object(pipeline, "analyze_text", return_value=fake_analysis), \
              mock.patch.dict(pipeline.SEARCHERS, fake_searchers), \
              mock.patch.object(pipeline, "rank_dimension", side_effect=fake_rank):
             res = pipeline.run_search(
                 None, brief="60秒以内的精品冷萃咖啡TVC",
-                platforms=["xinpianchang", "digitaling", "stash_motion"],
+                platforms=["xinpianchang", "digitaling", "stash_motion", "meta_ads", "gads"],
                 query="三顿半", query_type="brand", depth="quick", target_count=10, fresh=True,
             )
-        kept_urls = {v["url"] for g in res["groups"] for v in g["videos"]}
-        self.assertEqual(kept_urls, {"https://www.xinpianchang.com/a100001", "https://vimeo.com/99999999"})
+        by_url = {v["url"]: v for g in res["groups"] for v in g["videos"]}
+        self.assertEqual(set(by_url.keys()), {
+            "https://www.xinpianchang.com/a100001",
+            "https://vimeo.com/99999999",
+            "https://cdn.fbsbx.com/saturnbird_ad.mp4",
+            "https://adstransparency.google.com/cr1",
+        })
         self.assertEqual(res["stats"]["filtered"].get("duration"), 3)
+        # 已核实合法时长的条目保留 9 分；未知时长的投放库条目严格封顶 7 分且强制标注时长未知待确认
+        self.assertEqual(by_url["https://www.xinpianchang.com/a100001"]["score"], 9)
+        self.assertEqual(by_url["https://vimeo.com/99999999"]["score"], 9)
+        for ad_u in ("https://cdn.fbsbx.com/saturnbird_ad.mp4", "https://adstransparency.google.com/cr1"):
+            self.assertEqual(by_url[ad_u]["score"], 7)
+            self.assertIn("时长未知，需看片确认", by_url[ad_u]["reference"])
 
     def test_digitaling_safe_get_cap_and_403_circuit_breaker(self):
         dims = [

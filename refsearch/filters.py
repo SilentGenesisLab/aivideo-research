@@ -220,17 +220,25 @@ def rank_hint(f: dict) -> str:
         else:
             lines.append(f"用户优先要这些类型：{names}。属于这些类型的按相关度正常打分（即使不是广告正片也可以高分），其他类型适当降分。")
     lo, hi = f.get("min_duration") or 0, f.get("max_duration") or 0
-    if lo > 5 or (0 < hi < 300):
-        dur_desc = (f"{lo}~{hi} 秒" if (lo > 5 and 0 < hi < 300)
-                    else (f"{hi} 秒以内" if 0 < hi < 300 else f"{lo} 秒以上"))
+    if has_hard_duration(f):
+        if lo not in (0, 5) and hi and hi != 300:
+            dur_desc = f"{lo}~{hi} 秒"
+        elif hi and (hi != 300 or f.get("strict_duration")):
+            dur_desc = f"{hi} 秒以内"
+        else:
+            dur_desc = f"{lo} 秒以上"
         lines.append(
-            f"硬性时长要求：{dur_desc}。若某条候选显示「时长:未知」（如案例文章页未返回视频秒数），"
+            f"硬性时长要求：{dur_desc}。若某条候选显示「时长:未知」（如案例文章页或投放广告库未返回视频秒数），"
             f"因无法核实是否符合时长约束，评分最高不超过 7 分，且必须在 reference 末尾注明「（时长未知，需看片确认）」。"
         )
     return "\n".join(lines)
 
 
 # ---------------- 检索后：筛选 ----------------
+_PRO_DURATION_GUARD_SOURCES = frozenset({"xinpianchang", "digitaling", "stash_motion", "adsoftheworld"})
+_PRO_DURATION_GUARD_PLATFORMS = frozenset({"新片场", "数英", "Ads of the World", "Vimeo"})
+
+
 def guess_type(v: dict) -> str:
     text = f"{v.get('title', '')} {v.get('channel', '')} {v.get('description', '')}".lower()
     for k in ("case", "tvc", "brand", "ugc", "review", "cg", "story", "product"):  # 明确写了“广告片/TVC”的优先
@@ -244,11 +252,14 @@ def _text(v: dict) -> str:
 
 
 def pre_filter(v: dict, f: dict, default_max: int) -> str | None:
-    """重排前的硬筛选（省掉 AI 打分成本）。存在明确硬时长约束时，即使按需启用渠道也不允许 duration=None 穿透。"""
+    """重排前的硬筛选（省掉 AI 打分成本）。
+    本分支收窄硬时长未知拦截范围至新增/改造专业渠道（新片场/数英/Stash/AOTW），保持投放侧广告库及既有渠道兼容（全局治理留待 P0）。"""
     d = v.get("duration")
     hi = f["max_duration"] or default_max
     if d is None:
-        if has_hard_duration(f):
+        src = v.get("source")
+        in_pro_scope = (src in _PRO_DURATION_GUARD_SOURCES) if src else (v.get("platform") in _PRO_DURATION_GUARD_PLATFORMS)
+        if has_hard_duration(f) and in_pro_scope:
             return "duration"
     elif d <= 0 or d < max(5, f["min_duration"]) or (hi and d > hi):
         return "duration"
@@ -258,6 +269,21 @@ def pre_filter(v: dict, f: dict, default_max: int) -> str | None:
     if f["must"] and not any(w.lower() in text for w in f["must"]):
         return "must"
     return None
+
+
+def cap_unknown_duration(videos: list[dict], f: dict) -> list[dict]:
+    """硬时长约束下兼容放行的未知时长条目（如 Meta / Google 投放广告库），不得视为已满足硬时长要求：
+    代码层确定性封顶最高 7 分并强制补注「（时长未知，需看片确认）」。"""
+    if not has_hard_duration(f):
+        return videos
+    for v in videos:
+        if v.get("duration") is None and not v.get("rank_fallback"):
+            if v.get("score") is not None and v["score"] > 7:
+                v["score"] = 7
+            ref = (v.get("reference") or "").strip()
+            if "时长未知" not in ref:
+                v["reference"] = f"{ref}（时长未知，需看片确认）" if ref else "（时长未知，需看片确认）"
+    return videos
 
 
 def post_filter(v: dict, f: dict) -> str | None:

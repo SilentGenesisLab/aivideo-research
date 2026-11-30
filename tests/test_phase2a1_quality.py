@@ -139,15 +139,14 @@ class TestBatch3DurationRoutingBalanceAndDedupe(unittest.TestCase):
         self.assertEqual(filters.parse_brief_duration("高速吹风机实拍，15~60秒产品卖点广告"), (15, 60))
         self.assertEqual(filters.parse_brief_duration("冷热水 3 秒即溶，前 3 秒抓人钩子"), (0, 0))
 
-        # 默认未改时长参数时，自动应用 Brief 的 15~60s（无 5s 容差：61s 被过滤，60s 保留，硬时长约束下 duration=None 一并拦截）
+        # 默认未改时长参数时，自动应用 Brief 的 15~60s（无 5s 容差：61s 被过滤，60s 保留，None 保留）
         f_brief = filters.apply_brief_duration(filters.normalize({"min_duration": 5, "max_duration": 300}),
                                                "15~60秒产品卖点广告", max_duration=300)
         self.assertEqual((f_brief["min_duration"], f_brief["max_duration"]), (15, 60))
         self.assertEqual(filters.pre_filter({"title": "61s超限片", "duration": 61}, f_brief, 300), "duration")
         self.assertEqual(filters.pre_filter({"title": "14s超短片", "duration": 14}, f_brief, 300), "duration")
         self.assertIsNone(filters.pre_filter({"title": "60s压线片", "duration": 60}, f_brief, 300))
-        self.assertEqual(filters.pre_filter({"title": "数英无时长案例", "duration": None}, f_brief, 300), "duration")
-        self.assertIsNone(filters.pre_filter({"title": "无硬约束时保留无时长案例", "duration": None}, filters.default_filters(), 300))
+        self.assertIsNone(filters.pre_filter({"title": "数英无时长案例", "duration": None}, f_brief, 300))
         self.assertIn("时长未知", filters.rank_hint(f_brief))
 
         # 显式指定了非默认时长（如 max_duration=90 或 filters={'min_duration': 10, 'max_duration': 120}）时，显式优先

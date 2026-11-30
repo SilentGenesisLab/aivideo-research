@@ -495,6 +495,7 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
             try:
                 vids = rank_dimension(analysis, d, cands[d["key"]], batch_size=RANK_BATCH,
                                       hint=flt.rank_hint(f), brief=brief, on_batch=batch_done, errors=dim_errs)
+                flt.cap_unknown_duration(vids, f)
             except Exception as e:
                 dim_errs.append(f"重排「{d.get('name')}」：{str(e)[:150]}")
                 vids = [mark_fallback(v) for v in cands[d["key"]]]
@@ -600,6 +601,7 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
                         try:
                             sup_ranked = rank_dimension(analysis, d, sup_list, batch_size=RANK_BATCH,
                                                         hint=flt.rank_hint(f), brief=brief, errors=dim_errs)
+                            flt.cap_unknown_duration(sup_ranked, f)
                         except Exception as e:
                             dim_errs.append(f"补召回重排「{d.get('name')}」：{str(e)[:150]}")
                             sup_ranked = []
