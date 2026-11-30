@@ -425,9 +425,8 @@ function renderSources(list) {
     if (draft.sources_v === 3 || !hasMeta) {
       initialSet = new Set(draft.sources);
     } else {
-      // 旧草稿平滑迁移：剔除已下调为非默认的零召回/高耗时渠道，自动纳入新增默认专业源 stash_motion，保留用户其余勾选偏好
+      // 旧草稿剔除式迁移：只剔除已下调为非默认的零召回/高耗时/按需渠道，保留用户原有取消勾选偏好，不强行塞入按需渠道
       const migrated = draft.sources.filter(k => defaultSet.has(k));
-      if (defaultSet.has("stash_motion") && !migrated.includes("stash_motion")) migrated.push("stash_motion");
       initialSet = migrated.length ? new Set(migrated) : defaultSet;
     }
   } else {
@@ -478,7 +477,8 @@ function updEstimate() {
   const slowPicked = chosen.filter(s => s.slow || s.default === false);
   const slowSet = new Set(slowPicked.map(s => s.key));
   const heavySlow = slowSet.has("meta_ads") || slowSet.has("gads");
-  const slowExtra = (slowSet.has("meta_ads") ? 200 : 0) + (slowSet.has("gads") ? 45 : 0) + (slowSet.has("digitaling") ? 4 : 0);
+  const slowExtra = (slowSet.has("meta_ads") ? 200 : 0) + (slowSet.has("gads") ? 45 : 0)
+                  + (slowSet.has("digitaling") ? 4 : 0) + (slowSet.has("xinpianchang") ? 5 : 0);
   const sec = 30 + searches * 0.6 + rank * 3 + slowExtra;
   const slowNote = heavySlow ? " · 含慢速广告库渠道，耗时明显增加" : "";
   $("#est").textContent = langs ? `预计约 ${searches} 次检索 · ${sec < 90 ? "1~2" : sec < 200 ? "2~4" : sec < 400 ? "4~7" : "7~12"} 分钟${slowNote}` : "";

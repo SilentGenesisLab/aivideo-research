@@ -1,6 +1,6 @@
 # 视频参考检索与推荐能力线 Roadmap
 
-> 最后更新：2026-11-30 ｜ 当前版本状态：**Phase 3A 专业广告与创意素材渠道正式接入已完成（独立分支 `feat/pro-supply-channels`）**；新片场、`stash_motion`（Stash Media + Motionographer）与数英限流保护版已并入默认检索、预览、下载、缓存与遥测全链路，`adsoftheworld` 直连版与其余历史零召回渠道保持接口兼容并设为默认关闭；缩略图审美门禁保持独立原型等待 Agent D 多模态创意指纹实验结论统一合流。
+> 最后更新：2026-11-30 ｜ 当前版本状态：**Phase 3A 专业广告与创意素材渠道正式接入及独立验收收敛已完成（独立分支 `feat/pro-supply-channels`）**；新片场已作为唯一新增默认开启专业源并入独立单线程限频队列（单轮最多 6 词）及预览/下载/缓存/遥测闭环，`digitaling`、`stash_motion`、`adsoftheworld` 与历史零召回渠道统一设为 `default=False` 按需启用且严守硬时长约束（阻断 `duration=None` 穿透）；缩略图审美门禁保持独立原型等待多模态创意指纹实验结论统一合流。
 
 ---
 
@@ -49,12 +49,11 @@
   - 仅采信本机回环反代透传的客户端 IP 以防伪造请求头绕过登录限流，并在 HTTPS 反代下启用 `Secure + HttpOnly` 会话 Cookie。
 - **安全与业务回归验证**：新增 [test_phase2b1_security.py](tests/test_phase2b1_security.py) 全链路攻防测试，全库 **88 项 `unittest`**、[selftest.py](tests/selftest.py) **51 项离线自检**、[api_test.py](tests/api_test.py) **9 项离线安全工具校验**及前端脚本语法检查全部通过。
 
-### 6. Phase 3A：专业广告与创意素材渠道正式接入（当前分支）
-- **高价值专业素材源正式并网（[searchers.py](refsearch/searchers.py)、[pipeline.py](refsearch/pipeline.py)）**：
-  - **`xinpianchang`（新片场，默认启用・快渠道池）**：替换原 0 召回 `_bing_site`，解析公开 `/search` SSR 列表并实施 `0.85s` 礼貌间隔与 6h 本地结果缓存；通过公开播放器接口 `mod-api.xinpianchang.com` 解析免登 `720p/360p` MP4 直链（严格跳过需登录的 `1080p/4K` 空地址），全面打通站内 `<video>` 预览（支持真实 `played_ms` 播放埋点）、中转、原片下载与 `_downloads.json` 缓存索引；
-  - **`stash_motion`（Stash Media + Motionographer，默认启用・快渠道池）**：对接公开 WordPress REST API（`/wp-json/wp/v2/posts`）检索全球商业视效、三维产品与动态设计短片，提取内嵌 Vimeo / YouTube 作品并通过官方免鉴权 Vimeo `oEmbed` 补齐时长、作者与高清封面（自动过滤私密/已删除视频，24h 缓存）；
-  - **`digitaling`（数英网，默认启用・慢速限频熔断池）**：剥离广告泛词提取核心词消除多词空格 0 命中，补齐 `https:` 缩略图并优先含视频案例；纳入 `SLOW_SOURCES` 独立单线程顺序池，按维度优先级去重限额（单次最多 `3` 组核心词）并实施 `1.2s` 间隔、24h 缓存与 `HTTP 403/429` 600s 冷却熔断；
-  - **`adsoftheworld` 直连版与历史零召回渠道兼容降级**：将 `adsoftheworld` 升级为公开战役库直连提取内嵌正片（`Semaphore(2)` + 24h 缓存，`default=False` 按需勾选）；保留 `tencent`、`iqiyi`、`ispot`、`adweek`、`culturepub` 全部键名确保 `/api/sources` 与 `/api/v1/sources` 100% 向后兼容，统一调整为 `default=False`；移除 [platforms.py](refsearch/platforms.py) 中已返回 `HTTP 405` 的花瓣失效直抓函数。
+### 6. Phase 3A：专业广告与创意素材渠道正式接入与独立验收收敛（当前分支）
+- **高价值专业素材源并网与分层启用策略（[searchers.py](refsearch/searchers.py)、[pipeline.py](refsearch/pipeline.py)、[filters.py](refsearch/filters.py)）**：
+  - **`xinpianchang`（新片场，默认启用・独立单线程限频池）**：替换原 0 召回 `_bing_site`，解析公开 `/search` SSR 列表（99% 时长覆盖），纳入 `SLOW_SOURCES` 独立单线程限频队列并限制单轮最多 `6` 个去重词（优先覆盖全部维度首词，消除 `0.85s` 礼貌锁占满 12 线程主快池风险）；经公开 `mod-api` 解析免登 `720p/360p` MP4 直链（入缓存前强校验 `xpccdn.com`/`xinpianchang.com` 后缀与公网 IP，跳过 `1080p/4K` 空地址），统一经服务端安全中转与下载索引闭环；
+  - **`digitaling` / `stash_motion` / `adsoftheworld`（按需启用 `default=False`）与历史零召回渠道兼容降级**：保留数英核心词拆分 + 单线程 3 词上限 + 600s `403/429` 冷却、Stash/Motionographer WP REST + Vimeo `oEmbed` 富化、AOTW 公开战役直连提取，与 `tencent/iqiyi/ispot/adweek/culturepub` 一并置于 `NON_DEFAULT_SOURCES`（19 个键名 100% 向后兼容，前端旧草稿纯剔除式迁移不强塞按需源）；移除 [platforms.py](refsearch/platforms.py) 失效花瓣直抓函数；
+  - **全渠道安全拉取与硬时长约束防穿透**：`_stateless_get` 与 `search_digitaling` 统一委托 `security.safe_get`（逐跳公网 DNS 与连接对端 IP 二次校验，绝不为兼容本机 Fake-IP 降低安全强度）；[downloader.py](refsearch/downloader.py) 改用精确主机名后缀匹配出口与 `Referer`，[server.py](refsearch/server.py) `_DENIED_SIGNED_TOP` 补齐 `_pro_cache`；[filters.py](refsearch/filters.py) 在用户显式设定或 Brief 声明硬时长约束时严格拦截 `duration=None`，即使按需启用无时长渠道亦不可绕过硬时长红线。
 - **版权与访问授权边界**：
   - 仅访问各平台免登录公开接口与公开页面，绝不绕过登录墙、付费墙、反爬验证码或抓取受限高码率流；
   - 素材定位严格限定为**内部创意参考、拉片拆解与镜头/节奏复刻学习**，严禁将第三方商业成片画面、音频、商标或人物肖像直接裁剪拼接用于商业投放；

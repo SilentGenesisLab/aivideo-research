@@ -272,10 +272,14 @@ class TestBrowserSlotAndSearchers(unittest.TestCase):
             with self.assertRaises(requests.HTTPError):
                 searchers._bing_videos("cn.bing.com", "咖啡", 3)
         with mock.patch.object(searchers._direct, "get", return_value=bad_resp):
-            for fn in (searchers.search_youku, searchers.search_acfun,
-                       searchers.search_digitaling, searchers.search_dailymotion):
+            for fn in (searchers.search_youku, searchers.search_acfun, searchers.search_dailymotion):
                 with self.assertRaises(requests.HTTPError):
                     fn("coffee", 3)
+        with mock.patch("refsearch.security.safe_get", return_value=("https://www.digitaling.com/search/projects", 429, {}, b"")), \
+             mock.patch.object(searchers, "_polite_wait"):
+            with self.assertRaises(requests.HTTPError):
+                searchers.search_digitaling("coffee", 3)
+            searchers._digitaling_blocked_until = 0.0
 
     def test_bing_site_preserves_first_suffix_results_when_second_fails(self):
         v1 = _vid("抖音", "7151723653363797288", "三顿半咖啡广告",

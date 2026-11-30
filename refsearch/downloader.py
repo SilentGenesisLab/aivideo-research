@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import config
 from .searchers import UA, _PRO_UA, canonical, resolve_xinpianchang_mp4
@@ -153,11 +154,13 @@ def download(videos: list[dict], out_dir: Path, max_height: int = 720,
         ]
         if config.ffmpeg_path():
             cmd += ["--ffmpeg-location", config.ffmpeg_path()]
-        # 平台名 → 出口配置里的平台键：Google 透明度 / AOTW 返回的是 YouTube 链接时自动走 youtube 出口
+        # 平台名 → 出口配置里的平台键：Google 透明度 / AOTW 返回的是 YouTube 链接时按精确主机名走 youtube 出口
         # 条目带了 region 就用该地区出口（/discover 多地检索的结果），否则按平台默认出口
+        t_host = (urlparse(target_url).hostname or "").lower().rstrip(".")
+        is_yt = any(t_host == d or t_host.endswith("." + d) for d in ("youtube.com", "youtu.be"))
+        is_bili = t_host == "bilibili.com" or t_host.endswith(".bilibili.com")
         _key = _PLATFORM_PROXY_KEY.get(v.get("platform")) or (
-            "youtube" if ("youtube.com" in target_url or "youtu.be" in target_url)
-            else "bilibili" if "bilibili.com" in target_url else None
+            "youtube" if is_yt else "bilibili" if is_bili else None
         )
         if v.get("region"):
             _proxy = config.region_proxy(v["region"], _key or "tiktok", download=True)
@@ -170,7 +173,7 @@ def download(videos: list[dict], out_dir: Path, max_height: int = 720,
             cmd += ["--user-agent", UA]
         elif cu.startswith("https://www.xinpianchang.com/a"):
             cmd += ["--user-agent", _PRO_UA]
-        if v.get("platform") == "Bilibili" or "bilibili.com" in target_url:
+        if v.get("platform") == "Bilibili" or is_bili:
             cmd += ["--add-header", "Referer:https://www.bilibili.com/"]
         for hdr in extra_headers:
             cmd += ["--add-header", hdr]

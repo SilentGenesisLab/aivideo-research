@@ -1354,47 +1354,22 @@ def _polite_wait(host: str) -> None:
 
 def _stateless_get(url: str, params: dict | None = None, timeout: float = 12.0,
                    max_bytes: int = 3 * 1024 * 1024) -> str:
-    """无状态礼貌拉取（不累积跨页追踪 Cookie），限制重定向跳数与响应体积。"""
+    """无状态安全礼貌拉取（不累积跨页追踪 Cookie），统一委托 security.safe_get 逐跳执行公网 DNS 与对端套接口 IP 核验。"""
     from . import security
     req = requests.PreparedRequest()
     req.prepare_url(url, params)
     cur = req.url or url
     headers = {"User-Agent": _PRO_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
-    for _ in range(4):
-        u = urllib.parse.urlparse(cur)
-        host = (u.hostname or "").lower().rstrip(".")
-        if u.scheme not in ("http", "https") or not host:
-            raise security.UnsafeURL("仅支持 http/https 地址")
-        if host in ("localhost", "localhost.localdomain") or host.endswith((".localhost", ".local", ".internal")):
-            raise security.UnsafeURL("不允许本机或内网域名")
-        try:
-            import ipaddress
-            ipaddress.ip_address(host)
-            is_ip = True
-        except ValueError:
-            is_ip = False
-        if is_ip and not security.is_public_ip(host):
-            raise security.UnsafeURL("不允许内网或保留字面量 IP")
-        _polite_wait(u.netloc.lower())
-        r = requests.get(cur, headers=headers, timeout=timeout, stream=True, allow_redirects=False)
-        try:
-            if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
-                loc = r.headers.get("location")
-                if not loc:
-                    raise RuntimeError("重定向缺少 Location")
-                cur = urllib.parse.urljoin(cur, loc)
-                continue
-            r.raise_for_status()
-            chunks, total = [], 0
-            for chunk in r.iter_content(65536):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise RuntimeError("响应体积超出上限")
-                chunks.append(chunk)
-            return b"".join(chunks).decode("utf-8", errors="replace")
-        finally:
-            r.close()
-    raise RuntimeError("重定向次数过多")
+    _polite_wait(urllib.parse.urlparse(cur).netloc.lower())
+    final_url, status, _, body = security.safe_get(
+        cur, headers=headers, timeout=timeout, max_redirects=4, max_bytes=max_bytes,
+    )
+    if status >= 400:
+        resp = requests.Response()
+        resp.status_code = status
+        resp.url = final_url
+        raise requests.HTTPError(f"HTTP {status} for {urllib.parse.urlparse(final_url).netloc}", response=resp)
+    return body.decode("utf-8", errors="replace")
 
 
 def parse_xinpianchang_ssr(raw_html: str, limit: int = 8) -> list[dict]:
@@ -1487,6 +1462,7 @@ def resolve_xinpianchang_mp4(url: str, max_height: int = 720) -> dict:
             f"https://mod-api.xinpianchang.com/mod/api/v2/media/{vids[0]}",
             params={"appKey": keys[0]}, timeout=8, max_bytes=512 * 1024,
         )
+        from . import security
         data = (json.loads(media_txt).get("data") or {})
         prog = ((data.get("resource") or {}).get("progressive")) or []
         playable = []
@@ -1494,6 +1470,13 @@ def resolve_xinpianchang_mp4(url: str, max_height: int = 720) -> dict:
             mp4_url = _norm_https(item.get("url"))
             if not mp4_url or not mp4_url.startswith(("https://", "http://")):
                 continue  # 1080p/4K 在免登态下 url 为空，直接跳过
+            mp4_host = (urllib.parse.urlparse(mp4_url).hostname or "").lower().rstrip(".")
+            if not (mp4_host == "xinpianchang.com" or mp4_host.endswith((".xinpianchang.com", ".xpccdn.com"))):
+                continue
+            try:
+                security.check_public_url(mp4_url)
+            except security.UnsafeURL:
+                continue
             playable.append({
                 "url": mp4_url,
                 "height": int(item.get("height") or 0),
@@ -1553,18 +1536,20 @@ def search_digitaling(query: str, limit: int = 8) -> list[dict]:
            r'\s*<img src="([^"]*)" alt="([^"]*)"')
     out, seen = [], set()
     for tok in tokens:
-        _polite_wait("digitaling.com")
-        r = _direct.get("https://www.digitaling.com/search/projects", params={"kw": tok}, timeout=15)
-        sc = getattr(r, "status_code", None)
-        if isinstance(sc, int) and sc in (403, 429):
-            _digitaling_blocked_until = time.time() + 600
         try:
-            r.raise_for_status()
-        except Exception:
-            if out and not (isinstance(sc, int) and sc in (403, 429)):
+            t = _stateless_get("https://www.digitaling.com/search/projects", params={"kw": tok}, timeout=15)
+        except requests.HTTPError as e:
+            sc = getattr(e.response, "status_code", None)
+            if sc in (403, 429):
+                _digitaling_blocked_until = time.time() + 600
+                raise
+            if out:
                 break
             raise
-        t = r.text
+        except Exception:
+            if out:
+                break
+            raise
         matches = list(re.finditer(pat, t))
         for idx, m in enumerate(matches):
             url, pid, img, title = m.groups()

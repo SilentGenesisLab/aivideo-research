@@ -182,6 +182,15 @@ def parse_brief_duration(brief: str) -> tuple[int, int]:
     return (lo, hi)
 
 
+def has_hard_duration(f: dict) -> bool:
+    """判断是否存在用户显式设定或 Brief 声明的硬性时长约束（区别于系统默认 0~300s 兜底）。"""
+    if f.get("strict_duration"):
+        return True
+    lo = int(f.get("min_duration") or 0)
+    hi = int(f.get("max_duration") or 0)
+    return lo not in (0, 5) or hi not in (0, 300)
+
+
 def apply_brief_duration(f: dict, brief: str, max_duration: int = 300, default_max: int = 300) -> dict:
     """当调用方未显式自定义时长筛选时，执行 Brief 中的硬性时长约束；显式筛选参数冲突时以显式参数为准。"""
     out = dict(f)
@@ -197,6 +206,8 @@ def apply_brief_duration(f: dict, brief: str, max_duration: int = 300, default_m
         out["min_duration"] = b_lo
     if b_hi:
         out["max_duration"] = b_hi
+        if b_hi == default_max:
+            out["strict_duration"] = True
     return out
 
 
@@ -233,12 +244,14 @@ def _text(v: dict) -> str:
 
 
 def pre_filter(v: dict, f: dict, default_max: int) -> str | None:
-    """重排前的硬筛选（省掉 AI 打分成本）。返回被筛掉的原因，None 表示保留（duration=None 时长未知保留待标注）。"""
+    """重排前的硬筛选（省掉 AI 打分成本）。存在明确硬时长约束时，即使按需启用渠道也不允许 duration=None 穿透。"""
     d = v.get("duration")
     hi = f["max_duration"] or default_max
-    if d is not None:
-        if d <= 0 or d < max(5, f["min_duration"]) or (hi and d > hi):
+    if d is None:
+        if has_hard_duration(f):
             return "duration"
+    elif d <= 0 or d < max(5, f["min_duration"]) or (hi and d > hi):
+        return "duration"
     text = _text(v)
     if any(w.lower() in text for w in f["exclude"]):
         return "exclude"

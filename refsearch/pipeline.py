@@ -71,23 +71,26 @@ def load_partial(run_id: str, *, web_only: bool = False) -> dict | None:
     return data
 
 
-# 依赖外部凭证/出口或长期零召回的必应代搜渠道不参与默认检索；保留键名确保显式传 sources 时 100% 兼容。
+# 依赖外部凭证/出口、高频风控无时长、高噪音垂类或长期零召回的必应代搜渠道不参与默认检索；
+# 保留全部键名确保显式传 sources 时 100% 兼容，仅将高召回高时长完整度的新片场纳入默认启用集。
 NON_DEFAULT_SOURCES = frozenset({
-    "gads", "tencent", "iqiyi", "ispot", "adsoftheworld", "adweek", "culturepub",
+    "gads", "digitaling", "stash_motion",
+    "tencent", "iqiyi", "ispot", "adsoftheworld", "adweek", "culturepub",
 })
 DEFAULT_SOURCES = tuple(
     k for k in SOURCES
     if k not in NON_DEFAULT_SOURCES and (k != "meta_ads" or config.META_AD_LIBRARY_TOKEN)
 )
-# 慢速/强限流保护渠道：独立单线程顺序执行，且单次运行内首次报错自动熔断跳过该渠道剩余关键词。
-SLOW_SOURCES = frozenset({"meta_ads", "gads", "digitaling"})
+# 慢速/强限流保护渠道：独立单线程顺序执行（隔离全局礼貌锁，防止占满 12 线程主快池），且单轮首错自动熔断。
+SLOW_SOURCES = frozenset({"meta_ads", "gads", "digitaling", "xinpianchang"})
 META_SCRAPE_MAX_QUERIES = 2
 DIGITALING_MAX_QUERIES = 3
+XINPIANCHANG_MAX_QUERIES = 6
 
 
 def is_slow_source(pf: str) -> bool:
-    """判断渠道当前是否处于慢速/强限流保护模式（配了 Token 的 meta_ads 走 Graph API，不进慢渠道单线程池）。"""
-    return pf in ("gads", "digitaling") or (pf == "meta_ads" and not config.META_AD_LIBRARY_TOKEN)
+    """判断渠道当前是否处于独立单线程限频/慢速保护模式（配了 Token 的 meta_ads 走 Graph API，不进慢线程池）。"""
+    return pf in ("gads", "digitaling", "xinpianchang") or (pf == "meta_ads" and not config.META_AD_LIBRARY_TOKEN)
 _META_DIM_PRIORITY = {k: i for i, k in enumerate(
     ("brand", "product", "competitor", "category", "line2", "line3", "type", "emotion", "structure", "benchmark", "award")
 )}
@@ -159,8 +162,33 @@ def _plan_digitaling_tasks(tasks: list[tuple[str, str, str]]) -> list[tuple[str,
     return other + picked
 
 
+def _plan_xinpianchang_tasks(tasks: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """新片场纳入独立单线程限频池：优先保证各维度首词覆盖，再按维度优先级补齐至最多 6 个去重检索词。"""
+    other = [t for t in tasks if t[1] != "xinpianchang"]
+    per_dim_seen: dict[str, int] = {}
+    indexed = []
+    for t in tasks:
+        if t[1] != "xinpianchang":
+            continue
+        idx = per_dim_seen.get(t[0], 0)
+        per_dim_seen[t[0]] = idx + 1
+        indexed.append((idx, _META_DIM_PRIORITY.get(t[0], 99), t))
+    indexed.sort(key=lambda x: (x[0], x[1]))
+    picked: list[tuple[str, str, str]] = []
+    seen_q: set[str] = set()
+    for _, _, t in indexed:
+        qk = re.sub(r"\s+", " ", t[2].strip().lower())
+        if not qk or qk in seen_q:
+            continue
+        seen_q.add(qk)
+        picked.append(t)
+        if len(picked) >= XINPIANCHANG_MAX_QUERIES:
+            break
+    return other + picked
+
+
 def _plan_tasks(dimensions: list[dict], platforms: list[str]) -> list[tuple[str, str, str]]:
-    """生成 (dim_key, source_key, query) 检索任务；对数英及无 Token 的 meta_ads 抓取模式按维度优先级限词去重。"""
+    """生成 (dim_key, source_key, query) 检索任务；对新片场、数英及无 Token 的 meta_ads 抓取模式按优先级限词去重。"""
     raw_tasks = [
         (d["key"], pf, q)
         for d in dimensions
@@ -169,6 +197,8 @@ def _plan_tasks(dimensions: list[dict], platforms: list[str]) -> list[tuple[str,
         for q in d.get(f"queries_{lang}", [])
         if q
     ]
+    if "xinpianchang" in platforms:
+        raw_tasks = _plan_xinpianchang_tasks(raw_tasks)
     if "digitaling" in platforms:
         raw_tasks = _plan_digitaling_tasks(raw_tasks)
     if "meta_ads" in platforms and not config.META_AD_LIBRARY_TOKEN:
