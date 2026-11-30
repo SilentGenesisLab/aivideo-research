@@ -171,6 +171,11 @@ queued（排队）──▶ running（执行中）──▶ succeeded（成功�
 | GET | `/api/v1/pages/sites` | 全域搜索支持的站点清单与读正文能力 |
 | POST / GET | `/api/v1/pages/read` | 取网页正文（批量最多 20 条 / 单页） |
 | GET | `/api/v1/pages/sources` | 站点能力简表（兼容旧接入） |
+| POST | `/api/v1/discover` | 按账号/关键词发现 TikTok / YouTube 视频并按互动量排序（5.16） |
+| POST | `/api/v1/ads/searches` | **海外广告情报**：TikTok Creative Center Top Ads + Meta 广告资料库 + 商业情报库，带首投时间/投放天数/热度/直链（5.17） |
+| GET | `/api/v1/ads/searches/{ads_id}` | 广告检索结果 |
+| POST | `/api/v1/ads/searches/{ads_id}/archives` | 归档广告原片 |
+| GET | `/api/v1/ads/sources` · `/api/v1/ads/tiktok/filters` | 广告来源状态、TikTok 筛选项 |
 
 ### 5.1 GET /sources
 
@@ -1146,6 +1151,88 @@ curl -X POST https://videodata.sligenai.cn/api/v1/discover/{discover_id}/downloa
 **出口与地域**：TikTok 的发现和下载都走 `PLATFORM_PROXY` 里 `tiktok` 配的出口（当前是一台尼日利亚住宅代理）。
 要看别的地区的内容，要换出口，不是换参数。
 
+
+### 5.17 海外广告情报（`/ads`）
+
+检索海外**在投**广告，统一返回首投时间、活跃投放天数、互动/热度和视频直链，并可把原片归档到本机，方便下游做逐秒镜头与钩子拆解。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/ads/sources` | 来源清单与是否可用（商业情报库要配 key） |
+| GET | `/api/v1/ads/tiktok/filters` | TikTok Creative Center 的国家 / 行业 / 目标 / 语言 / 周期可选值 |
+| POST | `/api/v1/ads/searches` | 创建广告检索任务（异步），立即返回 `task_id` |
+| GET | `/api/v1/ads/searches/{ads_id}` | 检索结果（已归档的条目带 `archive.file_url`） |
+| POST | `/api/v1/ads/searches/{ads_id}/archives` | 把其中若干条原片归档到本机 |
+
+**来源**
+
+| key | 来源 | 怎么取 | 能筛 | 关键限制（2026-11-30 实测） |
+|---|---|---|---|---|
+| `tiktok_cc` | TikTok Creative Center · Top Ads | 无头浏览器打开一次榜单页截下签名头（`user-sign` 等），之后直接调它的内部接口 | 国家（28 个）、行业（258 个，可传 id 或英文名）、投放目标、广告语言；排序 `for_you / like / ctr / impression / play_2s_rate / play_6s_rate / cvr` | 周期**只有 7 / 30 / 180 天**（14 天由我们按素材创建时间算）；未登录**不能按关键词搜**（`keyword` 只在榜单文案和落地页里过滤）；未登录可见量有限：美国 7 天 36 条、30 天 183 条、180 天 400 条 |
+| `meta` | Meta 广告资料库（公开页） | 无头浏览器打开 facebook.com/ads/library，解析页面内嵌和滚动加载的广告 JSON | 关键词或主页 id（`advertiser_id`）、国家、只看在投；排序 `meta_order=impressions`（曝光从高到低，页面默认）/ `recent` | 非欧盟的商业广告**没有花费/曝光数字**（只有政治类有），热度用曝光排序名次、投放天数、版本数和主页粉丝来算 |
+| `foreplay` | Foreplay 广告情报库 | 官方 API（`FOREPLAY_API_KEY`） | 关键词、主页 id、投放天数区间、在投、窗口起始日 | 以 Meta 为主；没有曝光/花费/互动；带转写 |
+| `sc_meta` | ScrapeCreators · Meta 广告库 | 第三方 API（`SCRAPECREATORS_API_KEY`） | 关键词或主页 id、国家，固定按曝光排序 | 每页 1 credit |
+| `sc_tiktok` | ScrapeCreators · TikTok 官方广告库 | 同上 | 关键词、欧盟国家、时间窗 | **只有欧盟 / 英国 / 瑞士 / 土耳其等，不含美国**；带首次/最近展示日期、预估受众 |
+
+**请求示例**：美国 + 英国，最近 14 天新起来的宠物类广告，顺手归档前 5 条原片
+
+```bash
+curl -X POST https://videodata.sligenai.cn/api/v1/ads/searches \
+  -H "X-API-Key: <key>" -H "Content-Type: application/json" \
+  -d '{"sources":["tiktok_cc","meta"],"keyword":"pet","countries":["US","GB"],
+       "window_days":14,"limit":50,"archive_top":5}'
+# → {"task_id": "...", "status": "queued", "status_url": ".../api/v1/tasks/..."}
+# 任务成功后 result_url 指向 GET /api/v1/ads/searches/{ads_id}
+```
+
+只看 TikTok 某行业的 7 天榜单（不带关键词时只能用 `tiktok_cc`）：
+
+```json
+{"sources":["tiktok_cc"],"countries":["US","JP","BR"],"industry":"Games","period":7,"tiktok_order":"like","limit":60}
+```
+
+**请求参数**
+
+| 字段 | 说明 |
+|---|---|
+| `sources` | 默认 `["tiktok_cc","meta"]` |
+| `keyword` / `advertiser_id` | Meta 必须二选一；TikTok 只做本地过滤 |
+| `countries` | 国家代码数组，最多 10 个；同一条广告出现在多个国家会合并，`countries` 里列全 |
+| `industry` / `objective` / `ad_language` / `period` / `tiktok_order` | 只对 `tiktok_cc` 生效 |
+| `window_days` | 飙升窗口（如 7、14）。会给每条加 `rising`，并默认按 `velocity` 排 |
+| `rising_only` | 只要窗口内新素材 / 新上榜 / 名次上升的 |
+| `min_active_days` / `max_active_days` | 按投放天数筛：长跑爆款用下限，新素材用上限 |
+| `sort` | `heat`（默认）/ `velocity` / `active_days` / `recent` / `likes` / `versions` / `rank` |
+| `detail_top` | TikTok 前 N 条再取详情（默认 10）：补落地页、投放国家、评论/分享、1080p 直链 |
+| `archive_top` | 检索完顺手归档前 N 条原片 |
+
+**返回字段**（每条 `items[]`）
+
+| 字段 | 说明 |
+|---|---|
+| `source` / `platform` / `ad_id` / `url` | 来源、平台、广告 id、详情页（CC 详情页 / Meta 资料库页） |
+| `title` / `body` / `advertiser` / `landing_page` / `cta` | 文案、广告主、落地页、行动按钮 |
+| `countries` / `industry` / `objective` / `placements` | 投放国家、行业、投放目标、版位 |
+| `first_seen` + `first_seen_basis` | 首投日期。`delivery_start`=平台给的开始投放日（Meta）；`id_timestamp`=由 TikTok 素材 id 高 32 位推算的创建时间 |
+| `active_days` + `active_days_basis` | 活跃投放天数。`delivery`=开始到结束（Meta，在投的结束日为当天）；`since_first_seen`=创建至今（TikTok，是上限值） |
+| `metrics` | TikTok：`likes / comments / shares / ctr / cost_level`（0 低 1 中 2 高）/ `rank` / `period_days`；Meta：`versions`（同组素材版本数，加量信号）/ `page_likes` / `page_rank`（页面曝光排序名次）/ `spend` / `impressions` / `reach`（非欧盟商业广告为 null） |
+| `heat` | 同一来源结果内的**相对热度** 0~100，不是平台官方数字。TikTok=点赞、CTR、消耗档位的百分位均值；Meta=曝光排序名次、投放天数、版本数、主页粉丝的百分位均值 |
+| `velocity` | TikTok：点赞/天；其他来源：heat/投放天数 |
+| `rising` | 传了 `window_days` 才有：`new_creative`（首投在窗口内）、`new_on_chart` / `rank_change` / `likes_growth` / `vs_date`（要有 window 天前的榜单快照，见下） |
+| `video_url` / `video_quality` / `video_expires` | 平台原视频直链（mp4）和过期时间（Unix 秒）。**会过期**：TikTok 约 6 小时，Meta 约数天 |
+| `cover` / `duration` / `width` / `height` | 封面与规格 |
+| `archive` | 已归档时 `{ok, file_url, size_mb}`，`file_url` 是 7 天签名链接，过期后重新 GET 结果即可换新链接 |
+
+**归档**：`POST /ads/searches/{ads_id}/archives`，body `{"top":10}` 或 `{"ad_ids":["..."]}`。
+原片存在 `runs/_adlib/media/<source>/<ad_id>.mp4`，同一条广告跨任务只下一次；TikTok 直链过期时会自动重新取详情拿新链接。
+
+**飙升与每日快照**：Top Ads 没有官方的「飙升榜」，也没有 14 天周期。我们用两层信号：
+① 素材创建时间在窗口内（`new_creative`），配合 `velocity`（点赞/天）排序；
+② 每次拉 TikTok 榜单都会存一份快照（`runs/_adlib/snap/`），和 `window_days` 天前的快照比，得出新上榜、名次变化、点赞增长。
+第 ② 层要历史数据：部署后用 `tools/adlib_snapshot.py` 每天定时拍快照（默认 13 个国家 × 7/30 天），积累满 14 天后 14 天对比才完整。
+
+**性能**（121 实测）：首次取 TikTok 签名约 11 秒（之后 30 分钟内复用）；一个国家的 TikTok 榜单 + 5 条详情约 15 秒；Meta 一个国家 30 条约 20 秒；归档一条 1~30 MB，约 1~3 秒。任务串行执行（`ADS_WORKERS`，默认 1）。
+
 ---
 
 ## 9. 服务方配置（部署者看）
@@ -1172,8 +1259,12 @@ curl -X POST https://videodata.sligenai.cn/api/v1/discover/{discover_id}/downloa
 | `PROXY_URL` | 否 | 出口代理（`socks5h://` 让 DNS 也在代理侧解析）。只有 youtube/tiktok/bilibili/gads/meta 走代理 |
 | `PROXY_URLS` | 否 | 多个出口，逗号分隔，按顺序探测自动切换 |
 | `DOWNLOAD_PROXY_URL` / `DOWNLOAD_PROXY_URLS` | 否 | 下载专用出口；不配置时与搜索共用 |
-| `PLATFORM_PROXY` | 否 | 按平台指定出口，如 `gads=socks5h://127.0.0.1:1083,meta=socks5h://127.0.0.1:1083` |
+| `PLATFORM_PROXY` | 否 | 按平台指定出口，如 `gads=socks5h://127.0.0.1:1083,meta=socks5h://127.0.0.1:1083`。`/ads` 另认 `tiktok_cc`、`meta_lib` 两个键，不配时分别沿用 `tiktok`、`meta` 的出口 |
 | `GADS_PROXY_URLS` | 否 | Google 广告透明度中心的出口池（逗号分隔），被限流时轮换 |
+| `FOREPLAY_API_KEY` | 否 | Foreplay 广告情报库 API key（`/ads` 的 `foreplay` 来源） |
+| `SCRAPECREATORS_API_KEY` | 否 | ScrapeCreators API key（`/ads` 的 `sc_meta` / `sc_tiktok` 来源） |
+| `ADS_WORKERS` | 否 | 同时执行的广告情报任务数，默认 1（每个任务要起无头浏览器） |
+| `ADLIB_SNAP_COUNTRIES` | 否 | `tools/adlib_snapshot.py` 每天拍快照的国家，默认 `US,GB,DE,FR,JP,KR,BR,MX,ID,TH,VN,SA,AE` |
 | `INBOX_KEY` | 否 | 收件箱服务（4090）密钥，用于微信视频号下载/检索。不配置时 `/wxv` 返回 503。**不要写进仓库**，放 `.env` |
 
 修改后重启服务（`docker compose up -d` 或 `./start.sh`）。

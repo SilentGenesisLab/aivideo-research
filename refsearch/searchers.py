@@ -461,6 +461,24 @@ _META_START = re.compile(r"Started running on (\w{3} \d{1,2}, \d{4})")
 
 
 def _meta_scrape(query: str, limit: int) -> list[dict]:
+    # 先用 adlib 解析页面内嵌的广告 JSON（按曝光排序、带投放天数/版本数）；失败再退回按 DOM 位置归属
+    try:
+        from . import adlib
+        country = (config.META_AD_LIBRARY_COUNTRIES or ["US"])[0].strip() or "US"
+        got = adlib.meta_ads(query, country, True, "", limit)
+    except Exception:
+        got = []
+    if got:
+        return [_video(
+            "Meta 广告库", g["ad_id"], g["video_url"], g["title"][:120] or f"{g['advertiser']} 视频广告",
+            g["advertiser"], None, None, g["cover"],
+            f"Meta 广告资料库在投视频广告；广告主：{g['advertiser']}；开始投放：{g['first_seen'] or '未知'}，"
+            f"已投 {g['active_days'] or '?'} 天，{g['metrics'].get('versions') or 1} 个版本。素材文案：{g.get('body') or g['title']}",
+            g["first_seen"]) for g in got]
+    return _meta_scrape_dom(query, limit)
+
+
+def _meta_scrape_dom(query: str, limit: int) -> list[dict]:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
