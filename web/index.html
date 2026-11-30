@@ -574,8 +574,8 @@ async function refreshTasks() {
       if (t.kind === "download" && t.status === "done" && current && current.run_id === t.run_id) {
         await viewRun(t.run_id, false);
       } else if (t.kind === "video-insight" && t.status === "done" && current && current.run_id === t.run_id
-                 && (current.insight_ui_enabled || new URLSearchParams(location.search).get("insight") === "1")) {
-        await viewRun(t.run_id, false, true);
+                 && current.insight_ui_enabled) {
+        await syncCurrentInsights(t.run_id);
       }
     }
   }
@@ -725,21 +725,113 @@ function renderInsightBlock(ins) {
   return `<div class="vinsight"><div class="ichips"><span class="ibadge ${evCls}">${esc(evText)}</span>${riskHtml}${stylesHtml}</div>${momHtml}${audioHtml}</div>`;
 }
 
+function renderGraytipInner(res, isLive = false) {
+  const showInsight = !isLive && res.insight_mode !== "off" && !!res.insight_ui_enabled;
+  const wantTrial = !isLive && !showInsight && res.insight_mode === "shadow" && new URLSearchParams(location.search).get("insight") === "1";
+  const insSum = showInsight ? (res.insight_summary || null) : null;
+  let body = `<b>候选池，需人工看片：</b>当前系统处于内部灰度阶段，主推荐排序仅基于文本元数据生成（不自动剔除候选）。`;
+  if (showInsight) {
+    body += `已开启<b>受控多模态辅助参考</b>${insSum ? `（已核验画面 ${insSum.verified_count || 0}/${insSum.selected_count || 0} 条 · 风险软提示 ${insSum.warn_count || 0} 条）` : "（尚无该批次核验缓存）"}，画面事实节点与 AI 视听解读已分层标注，用于复刻前<b>仍须点开看片核实</b>。`;
+    body += ` <button type="button" class="linkbtn" id="runinsightbtn">触发/刷新视频核验</button>`;
+    if (res.insight_mode === "shadow") body += ` · <button type="button" class="linkbtn" id="triallockbtn">退出内部试用</button>`;
+  } else {
+    body += `用于拉片拆解或复刻前<b>请务必点开看片核实</b>，欢迎在卡片下方标记「可参考 / 错配」。`;
+    if (wantTrial) {
+      body += res.insight_trial_available
+        ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;align-items:center"><b>内部受控试用门禁：</b><input type="password" id="trialpwd" placeholder="输入服务端试用口令" style="width:168px;padding:3px 8px;font-size:12px"><button type="button" class="ghost" id="trialunlockbtn" style="padding:3px 10px;font-size:12px">授权开启</button><span class="note" id="trialmsg"></span></div>`
+        : `<div class="note" style="margin-top:4px">内部试用入口：服务端未配置 <code>VIDEO_INSIGHT_TRIAL_TOKEN</code>，当前不可解锁辅助卡片。</div>`;
+    }
+  }
+  return body;
+}
+
+function bindGraytipActions(res) {
+  if ($("#runinsightbtn")) {
+    $("#runinsightbtn").onclick = async e => {
+      e.target.disabled = true;
+      try {
+        const r = await fetch(`/api/runs/${encodeURIComponent(res.run_id)}/insights`, {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.detail || "触发失败");
+        $("#log").textContent = "已提交异步视频核验任务，完成后将原位增量更新辅助标签（不影响已勾选视频）。";
+        refreshTasks();
+      } catch (err) {
+        alert(err.message);
+        e.target.disabled = false;
+      }
+    };
+  }
+  if ($("#trialunlockbtn")) {
+    const doUnlock = async () => {
+      const tok = ($("#trialpwd")?.value || "").trim();
+      if (!tok) return;
+      $("#trialunlockbtn").disabled = true;
+      try {
+        const r = await fetch("/api/insight-trial", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({token: tok})});
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.detail || "授权失败");
+        await syncCurrentInsights(res.run_id);
+      } catch (err) {
+        if ($("#trialmsg")) $("#trialmsg").innerHTML = `<span class="err">${esc(err.message)}</span>`;
+        $("#trialunlockbtn").disabled = false;
+      }
+    };
+    $("#trialunlockbtn").onclick = doUnlock;
+    if ($("#trialpwd")) $("#trialpwd").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); doUnlock(); } };
+  }
+  if ($("#triallockbtn")) {
+    $("#triallockbtn").onclick = async () => {
+      await fetch("/api/insight-trial", {method: "DELETE"}).catch(() => {});
+      await syncCurrentInsights(res.run_id);
+    };
+  }
+}
+
+async function syncCurrentInsights(id) {
+  if (!current || current.run_id !== id) return;
+  const r = await fetch(`/api/runs/${encodeURIComponent(id)}`, {cache: "no-store"});
+  if (!r.ok || !current || current.run_id !== id) return;
+  const next = await r.json();
+  Object.assign(current, {
+    insight_mode: next.insight_mode,
+    insight_ui_enabled: !!next.insight_ui_enabled,
+    insight_trial_available: !!next.insight_trial_available,
+    video_insights: next.video_insights || {},
+    insight_summary: next.insight_summary || null,
+  });
+  const tip = $("#out .graytip");
+  if (tip) {
+    tip.innerHTML = renderGraytipInner(current, false);
+    bindGraytipActions(current);
+  }
+  const show = current.insight_mode !== "off" && !!current.insight_ui_enabled;
+  const map = show ? (current.video_insights || {}) : {};
+  document.querySelectorAll("#out .v").forEach(cardEl => {
+    const u = cardEl.dataset.url || "";
+    const vb = cardEl.querySelector(".vb");
+    if (!vb) return;
+    const old = vb.querySelector(".vinsight");
+    const html = show && map[u] ? renderInsightBlock(map[u]) : "";
+    if (old) {
+      if (html) old.outerHTML = html;
+      else old.remove();
+    } else if (html) {
+      const pick = vb.querySelector(".pick");
+      if (pick) pick.insertAdjacentHTML("beforebegin", html);
+      else vb.insertAdjacentHTML("beforeend", html);
+    }
+  });
+}
+
 function render(res) {
   const isLive = !!res.progress;  // 中间结果：没有下载、筛选栏和参考平台抓取
   current = isLive ? null : res;
   const p = res.analysis.product, s = res.stats;
   const dl = Object.fromEntries((res.downloads || []).map(d => [d.url, d]));
   const ufb = res.user_feedback || {};
-  const showInsight = !isLive && res.insight_mode !== "off" && (!!res.insight_ui_enabled || new URLSearchParams(location.search).get("insight") === "1");
+  const showInsight = !isLive && res.insight_mode !== "off" && !!res.insight_ui_enabled;
   const vInsights = showInsight ? (res.video_insights || {}) : {};
-  const insSum = showInsight ? (res.insight_summary || null) : null;
-  let h = `<div class="graytip"><b>候选池，需人工看片：</b>当前系统处于内部灰度阶段，主推荐排序仅基于文本元数据生成（不自动剔除候选）。${
-    showInsight
-      ? `已开启<b>受控多模态辅助参考</b>${insSum ? `（已核验画面 ${insSum.verified_count || 0}/${insSum.selected_count || 0} 条 · 风险软提示 ${insSum.warn_count || 0} 条）` : "（尚无该批次核验缓存）"}，画面事实节点与 AI 视听解读已分层标注，用于复刻前<b>仍须点开看片核实</b>。${
-          !isLive ? ` <button type="button" class="linkbtn" id="runinsightbtn">触发/刷新视频核验</button>` : ""}`
-      : `用于拉片拆解或复刻前<b>请务必点开看片核实</b>，欢迎在卡片下方标记「可参考 / 错配」。`
-  }</div>`;
+  let h = `<div class="graytip">${renderGraytipInner(res, isLive)}</div>`;
   h += `<div class="card"><h3 style="margin-top:0">产品画像${isLive ? `<span class="live">检索中 ${res.progress.pct}%</span>` : ""} <span class="note">· ${esc(res.created || "")}${res.brief ? " · " + esc(res.brief) : ""}</span></h3><div class="profile">
     <div><b>品牌</b>${esc(p.brand)}</div><div><b>产品</b>${esc(p.name)}</div>
     <div><b>品类</b>${esc(p.category)}</div><div><b>调性</b>${esc(p.tone)}</div>
@@ -819,21 +911,7 @@ function render(res) {
     updSel();
   });
   bindCardFeedback();
-  if ($("#runinsightbtn")) {
-    $("#runinsightbtn").onclick = async e => {
-      e.target.disabled = true;
-      try {
-        const r = await fetch(`/api/runs/${encodeURIComponent(res.run_id)}/insights`, {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
-        const j = await r.json();
-        if (!r.ok) throw new Error(j.detail || "触发失败");
-        $("#log").textContent = "已提交异步视频核验任务，完成后将自动刷新辅助标签。";
-        refreshTasks();
-      } catch (err) {
-        alert(err.message);
-        e.target.disabled = false;
-      }
-    };
-  }
+  bindGraytipActions(res);
   updSel();
   if (!isLive) res.platform_links.forEach((pl, i) => pl.direct && loadPlatform(pl, $("#pf" + i)));
 }

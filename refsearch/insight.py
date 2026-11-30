@@ -38,7 +38,7 @@ from . import config, downloader, images, player, security, stats, tasks
 from .searchers import UA, canonical
 
 SCHEMA_VER = "v1.1"
-EST_CALL_COST_USD = 0.0085  # 单次多模态调用保守预估（用于并发预算预留护栏）
+EST_CALL_COST_USD = 0.0055  # 单次多模态调用保守预估（实测均值 $0.0047，用于跨任务/跨进程原子预留）
 
 _YT_WATCH_RE = re.compile(
     r"^https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?.*?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})(?:[?&/#]|$)",
@@ -172,13 +172,25 @@ MATCH_COMPACT_RESPONSE_SCHEMA = {
                              "transferability", "recommendation_tier", "rank_score",
                              "evidence_timestamps", "transfer_suggestion"],
                 "properties": {
-                    "cand_idx": {"type": "INTEGER"},
+                    "cand_idx": {"type": "INTEGER", "description": "候选行开头的整数编号"},
                     "entity_relation": {"type": "STRING", "enum": ["own_product", "same_brand_other_line", "direct_competitor", "same_category", "cross_industry"]},
-                    "product_relevance": {"type": "INTEGER"},
-                    "creative_match": {"type": "INTEGER"},
-                    "transferability": {"type": "INTEGER"},
+                    "product_relevance": {
+                        "type": "NUMBER",
+                        "description": "0.0~10.0十进制评分(严禁1-5分制或全打10)：own_product 8.5~9.8，direct_competitor/same_brand 7.5~9.0，same_category 6.5~8.4，cross_industry必须<=3.0",
+                    },
+                    "creative_match": {
+                        "type": "NUMBER",
+                        "description": "0.0~10.0纯视觉/镜头/节奏与需求的真实契合度(拉开梯度，勿全打10)：全部核心要素有镜头实证8.0~9.6，部分契合6.0~7.8，缺关键镜头要素或影调相反<=5.2，未看片<=5.0",
+                    },
+                    "transferability": {
+                        "type": "NUMBER",
+                        "description": "0.0~10.0镜头构图与节奏复刻迁移到目标产品的可执行度(保留1位小数，拉开梯度)",
+                    },
                     "recommendation_tier": {"type": "STRING", "enum": ["direct_reference", "cross_industry_inspiration", "not_recommended"]},
-                    "rank_score": {"type": "NUMBER"},
+                    "rank_score": {
+                        "type": "NUMBER",
+                        "description": "0.0~10.0综合排序分(保留1位小数，避免平局，约0.6*creative_match+0.3*transferability+0.1*product_relevance，direct_reference可+0.3)",
+                    },
                     "evidence_timestamps": {"type": "ARRAY", "items": {"type": "STRING"}},
                     "transfer_suggestion": {"type": "STRING"},
                 },
@@ -429,6 +441,7 @@ def normalize_insight(raw: dict | None, *, modality: str, duration_s: float = 0.
         return {
             "schema_ver": SCHEMA_VER,
             "modality": "metadata_unwatched",
+            "duration_s": round(float(duration_s), 1) if duration_s else None,
             "evidence_level": "metadata_unwatched",
             "evidence_badge": "未解析正片（仅凭元数据）",
             "risk_level": "unverified",
@@ -555,9 +568,11 @@ def normalize_insight(raw: dict | None, *, modality: str, duration_s: float = 0.
         for p in (raw.get("palette") or [])[:4] if p.get("color_family") in COLOR_FAMILIES
     ]
 
+    norm_dur = round(float(duration_s or (offline_metrics or {}).get("duration_s") or 0.0), 1)
     return {
         "schema_ver": SCHEMA_VER,
         "modality": modality,
+        "duration_s": norm_dur if norm_dur > 0 else None,
         "evidence_level": ev_level,
         "evidence_badge": ev_badge,
         "risk_level": risk_level,
@@ -585,22 +600,28 @@ def normalize_insight(raw: dict | None, *, modality: str, duration_s: float = 0.
     }
 
 
-def build_compact_card(insight: dict, title: str = "", platform: str = "") -> str:
-    """将统一归一化后的创意指纹序列化为 ~150 tokens 的单行紧凑检索卡（与低思考索引 100% 字段闭环对齐）。"""
+def build_compact_card(insight: dict, title: str = "", platform: str = "", duration_s: float = 0.0) -> str:
+    """将统一归一化后的创意指纹序列化为 ~160 tokens 的单行紧凑检索卡（完整对齐实验方案形态、时长与镜头类型字段）。"""
     ev = insight.get("evidence_level") or "metadata_unwatched"
+    dur = float(duration_s or insight.get("duration_s") or 0.0)
+    dur_str = f"{int(round(dur))}s" if dur > 0 else "未知"
     if ev == "metadata_unwatched":
-        return f"状态:未看片(仅元数据) | 平台:{platform} | 标题:{(title or '')[:45]}"
+        return f"状态:未看片(仅元数据) | 平台:{platform} | 时长:{dur_str} | 标题:{(title or '')[:45]}"
     pal = ",".join(f"{p['color_family']}({p['share']})" for p in (insight.get("palette") or [])[:3])
-    moms = "; ".join(f"{m['t']} {m['label'][:14]}" for m in (insight.get("verified_moments") or [])[:3])
+    moms = "; ".join(
+        f"{m['t']} {m.get('move') or m.get('kind', '')}:{m['label'][:14]}"
+        for m in (insight.get("verified_moments") or [])[:3]
+    )
+    forms = ",".join(insight.get("content_forms") or []) or "未分类"
     brands = ",".join(insight.get("brands_seen") or []) or "无明确品牌标"
     risks = ",".join(insight.get("risk_badges") or []) or "正常"
     return (
-        f"证据:{ev} | 风险:{insight.get('risk_level')}({risks}) "
+        f"证据:{ev} | 时长:{dur_str} | 形态:{forms} | 风险:{insight.get('risk_level')}({risks}) "
         f"| 实体:{brands}/{insight.get('category_actual') or '未知'} (标题:{(title or '')[:24]}) "
         f"| 色彩:{insight.get('color_temperature')}/{insight.get('lighting_key')}[{pal}] "
         f"| 风格:{','.join(insight.get('style_tags') or [])} | 构图:{','.join(insight.get('composition') or [])} "
         f"| 光影:{','.join(insight.get('lighting') or [])} | 节奏:{insight.get('pace')}({insight.get('est_cuts_per_10s')}/10s) "
-        f"| 结构:{insight.get('narrative_structure')} | 关键点:[{moms}] | 摘要:{insight.get('summary_for_matching', '')}"
+        f"| 结构:{insight.get('narrative_structure')} | 镜头:[{moms}] | 摘要:{insight.get('summary_for_matching', '')}"
     )
 
 
@@ -707,16 +728,19 @@ def analyze_video_candidate(
     run_id: str = "",
     run_dir: Path | None = None,
     client: str = "",
-    budget_state: dict | None = None,
-    budget_lock: threading.Lock | None = None,
+    run_cap: float | None = None,
+    day_cap: float | None = None,
 ) -> dict:
-    """对单条候选视频执行缓存查询 -> 预算检查 -> 自适应采集 -> Gemini 低思考提取 -> 落库与遥测记录。"""
+    """对单条候选视频执行缓存查询 -> 熔断/跨进程预算预留 -> 自适应采集 -> Gemini 低思考提取 -> 落库与遥测记录。"""
     url = (video_meta.get("url") or "").strip()
     cu = canonical(url)
     pf = (video_meta.get("platform") or "").strip()
     title = (video_meta.get("title") or "").strip()
     dur_hint = float(video_meta.get("duration") or 0.0)
     t_start = time.time()
+
+    if config.VIDEO_INSIGHT_MODE == "off":
+        return normalize_insight(None, modality="metadata_unwatched", fail_reason="mode_off")
 
     # 1. 持久化创意指纹缓存命中检查
     cached = stats.get_cached_insight(cu, config.GEMINI_MODEL, SCHEMA_VER)
@@ -751,7 +775,7 @@ def analyze_video_candidate(
             })
             return ins
 
-    # 3. 预算护栏检查（单次运行上限默认 $0.12 + 每日上限默认 $5.0）
+    # 3. 密钥与跨任务/跨进程 SQLite 原子预算护栏检查（单次默认 $0.12 + 每日默认 $5.0，严禁首条越界放行）
     if not config.GEMINI_API_KEY:
         ins = normalize_insight(None, modality="metadata_unwatched", fail_reason="missing_gemini_api_key")
         stats.log_insight_event({
@@ -762,175 +786,174 @@ def analyze_video_candidate(
         })
         return ins
 
-    if budget_state is not None and budget_lock is not None:
-        with budget_lock:
-            committed = budget_state["spent_run"] + budget_state["reserved"]
-            if budget_state["run_cap"] <= 0.0005 or (committed > 0 and committed + EST_CALL_COST_USD > budget_state["run_cap"] + 1e-9):
-                ins = normalize_insight(None, modality="metadata_unwatched", fail_reason="run_budget_reached")
-                stats.log_insight_event({
-                    "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "budget_skip",
-                    "modality": "metadata_unwatched", "evidence_level": "metadata_unwatched", "risk_level": "unverified",
-                    "fetch_ms": 0, "infer_ms": 0, "total_ms": 0, "cost_usd": 0.0,
-                    "fail_reason": "run_budget_reached", "client": client,
-                })
-                return ins
-            if budget_state["day_cap"] <= 0.0005 or budget_state["spent_day"] + committed >= budget_state["day_cap"]:
-                ins = normalize_insight(None, modality="metadata_unwatched", fail_reason="daily_budget_reached")
-                stats.log_insight_event({
-                    "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "budget_skip",
-                    "modality": "metadata_unwatched", "evidence_level": "metadata_unwatched", "risk_level": "unverified",
-                    "fetch_ms": 0, "infer_ms": 0, "total_ms": 0, "cost_usd": 0.0,
-                    "fail_reason": "daily_budget_reached", "client": client,
-                })
-                return ins
-            budget_state["reserved"] += EST_CALL_COST_USD
+    eff_run_cap = config.VIDEO_INSIGHT_RUN_BUDGET_USD if run_cap is None else float(run_cap)
+    eff_day_cap = config.VIDEO_INSIGHT_DAILY_BUDGET_USD if day_cap is None else float(day_cap)
+    res_tok = ""
+    ok_bud, bud_reason, res_tok = stats.reserve_insight_budget(run_id, EST_CALL_COST_USD, eff_run_cap, eff_day_cap)
+    if not ok_bud:
+        ins = normalize_insight(None, modality="metadata_unwatched", fail_reason=bud_reason)
+        stats.log_insight_event({
+            "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "budget_skip",
+            "modality": "metadata_unwatched", "evidence_level": "metadata_unwatched", "risk_level": "unverified",
+            "fetch_ms": 0, "infer_ms": 0, "total_ms": 0, "cost_usd": 0.0,
+            "fail_reason": bud_reason, "client": client,
+        })
+        return ins
 
     fetch_ms = 0
     modality = "metadata_unwatched"
     offline_m: dict | None = None
     res_api: dict | None = None
     fail_reason = ""
+    t_prep0 = time.time()
 
     try:
-        with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            if yt_url:
-                modality = "youtube_url"
-                prompt = _build_extraction_prompt(video_meta, modality)
-                parts = [{"fileData": {"mimeType": "video/*", "fileUri": yt_url}}, {"text": prompt}]
-                res_api = call_gemini_json(
-                    parts, response_schema=FINGERPRINT_RESPONSE_SCHEMA,
-                    thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
-                )
-                # 若公开链接受地区/私享限制被拒，尝试回退外站公开缩略图做单帧弱核验
-                if not res_api["ok"] and video_meta.get("thumbnail"):
-                    t_cov0 = time.time()
-                    thumb_webp = images.remote_thumb(video_meta["thumbnail"], 480)
-                    fetch_ms += int(round((time.time() - t_cov0) * 1000))
-                    if thumb_webp and thumb_webp.is_file():
-                        cov_jpg = td_path / "cover.jpg"
-                        with Image.open(thumb_webp) as im:
-                            im.convert("RGB").save(cov_jpg, quality=82)
-                        modality = "cover_only"
-                        prompt_cov = _build_extraction_prompt(video_meta, modality)
-                        b64 = base64.b64encode(cov_jpg.read_bytes()).decode("ascii")
-                        res_api = call_gemini_json(
-                            [{"inlineData": {"mimeType": "image/jpeg", "data": b64}}, {"text": prompt_cov}],
-                            response_schema=FINGERPRINT_RESPONSE_SCHEMA,
-                            thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
-                        )
-            else:
-                t_f0 = time.time()
-                if not local_mp4:
-                    local_mp4, fail_reason = _fetch_ephemeral_mp4(video_meta, td_path)
-                fetch_ms = int(round((time.time() - t_f0) * 1000))
-                if not local_mp4:
-                    ins = normalize_insight(None, modality="metadata_unwatched", fail_reason=fail_reason or "stream_fetch_failed")
-                    stats.log_insight_event({
-                        "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "unverified_skip",
-                        "modality": "metadata_unwatched", "evidence_level": "metadata_unwatched", "risk_level": "unverified",
-                        "fetch_ms": fetch_ms, "infer_ms": 0, "total_ms": int(round((time.time() - t_start) * 1000)),
-                        "cost_usd": 0.0, "fail_reason": fail_reason or "stream_fetch_failed", "client": client,
-                    })
-                    return ins
-
-                t_m0 = time.time()
-                offline_m = _probe_and_measure_local_video(local_mp4)
-                eff_dur = offline_m["duration_s"] or dur_hint
-                # 长片（>75s）强制路由至带时间戳角标的故事板拼图，规避长视频上传延迟尖峰
-                if eff_dur > config.VIDEO_INSIGHT_STORYBOARD_SEC:
-                    grid_jpg = td_path / "grid.jpg"
-                    stamps = _make_storyboard_grid(local_mp4, grid_jpg, eff_dur, offline_m["all_cuts"])
-                    fetch_ms += int(round((time.time() - t_m0) * 1000))
-                    if grid_jpg.is_file() and stamps:
-                        modality = "storyboard_grid"
-                        b64 = base64.b64encode(grid_jpg.read_bytes()).decode("ascii")
-                        prompt = _build_extraction_prompt(video_meta, modality, stamps=stamps)
-                        res_api = call_gemini_json(
-                            [{"inlineData": {"mimeType": "image/jpeg", "data": b64}}, {"text": prompt}],
-                            response_schema=FINGERPRINT_RESPONSE_SCHEMA,
-                            thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
-                        )
-                    else:
-                        fail_reason = "storyboard_build_failed"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                if yt_url:
+                    modality = "youtube_url"
+                    prompt = _build_extraction_prompt(video_meta, modality)
+                    parts = [{"fileData": {"mimeType": "video/*", "fileUri": yt_url}}, {"text": prompt}]
+                    res_api = call_gemini_json(
+                        parts, response_schema=FINGERPRINT_RESPONSE_SCHEMA,
+                        thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
+                    )
+                    # 若公开链接受地区/私享限制被拒，尝试回退外站公开缩略图做单帧弱核验
+                    if not res_api["ok"] and video_meta.get("thumbnail"):
+                        t_cov0 = time.time()
+                        thumb_webp = images.remote_thumb(video_meta["thumbnail"], 480)
+                        fetch_ms += int(round((time.time() - t_cov0) * 1000))
+                        if thumb_webp and thumb_webp.is_file():
+                            cov_jpg = td_path / "cover.jpg"
+                            with Image.open(thumb_webp) as im:
+                                im.convert("RGB").save(cov_jpg, quality=82)
+                            modality = "cover_only"
+                            prompt_cov = _build_extraction_prompt(video_meta, modality)
+                            b64 = base64.b64encode(cov_jpg.read_bytes()).decode("ascii")
+                            res_api = call_gemini_json(
+                                [{"inlineData": {"mimeType": "image/jpeg", "data": b64}}, {"text": prompt_cov}],
+                                response_schema=FINGERPRINT_RESPONSE_SCHEMA,
+                                thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
+                            )
                 else:
-                    comp_mp4 = td_path / "comp.mp4"
-                    ok_comp = _make_compressed_mp4(local_mp4, comp_mp4)
-                    use_mp4 = comp_mp4 if ok_comp else local_mp4
-                    fetch_ms += int(round((time.time() - t_m0) * 1000))
-                    if use_mp4.stat().st_size > 19 * 1024 * 1024:
-                        fail_reason = "video_too_large_for_inline"
+                    t_f0 = time.time()
+                    if not local_mp4:
+                        local_mp4, fail_reason = _fetch_ephemeral_mp4(video_meta, td_path)
+                    fetch_ms = int(round((time.time() - t_f0) * 1000))
+                    if not local_mp4:
+                        ins = normalize_insight(None, modality="metadata_unwatched", fail_reason=fail_reason or "stream_fetch_failed")
+                        stats.log_insight_event({
+                            "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "unverified_skip",
+                            "modality": "metadata_unwatched", "evidence_level": "metadata_unwatched", "risk_level": "unverified",
+                            "fetch_ms": fetch_ms, "infer_ms": 0, "total_ms": int(round((time.time() - t_start) * 1000)),
+                            "cost_usd": 0.0, "fail_reason": fail_reason or "stream_fetch_failed", "client": client,
+                        }, reservation_token=res_tok)
+                        res_tok = ""
+                        return ins
+
+                    t_m0 = time.time()
+                    offline_m = _probe_and_measure_local_video(local_mp4)
+                    eff_dur = offline_m["duration_s"] or dur_hint
+                    # 长片（>75s）强制路由至带时间戳角标的故事板拼图，规避长视频上传延迟尖峰
+                    if eff_dur > config.VIDEO_INSIGHT_STORYBOARD_SEC:
+                        grid_jpg = td_path / "grid.jpg"
+                        stamps = _make_storyboard_grid(local_mp4, grid_jpg, eff_dur, offline_m["all_cuts"])
+                        fetch_ms += int(round((time.time() - t_m0) * 1000))
+                        if grid_jpg.is_file() and stamps:
+                            modality = "storyboard_grid"
+                            b64 = base64.b64encode(grid_jpg.read_bytes()).decode("ascii")
+                            prompt = _build_extraction_prompt(video_meta, modality, stamps=stamps)
+                            res_api = call_gemini_json(
+                                [{"inlineData": {"mimeType": "image/jpeg", "data": b64}}, {"text": prompt}],
+                                response_schema=FINGERPRINT_RESPONSE_SCHEMA,
+                                thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
+                            )
+                        else:
+                            fail_reason = "storyboard_build_failed"
                     else:
-                        modality = "compressed_video"
-                        b64 = base64.b64encode(use_mp4.read_bytes()).decode("ascii")
-                        vpart: dict = {"inlineData": {"mimeType": "video/mp4", "data": b64}}
-                        if offline_m["eff_cuts_per_10s"] >= 8.0:
-                            vpart["videoMetadata"] = {"fps": 2.0}
-                        prompt = _build_extraction_prompt(video_meta, modality)
-                        res_api = call_gemini_json(
-                            [vpart, {"text": prompt}],
-                            response_schema=FINGERPRINT_RESPONSE_SCHEMA,
-                            thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
-                        )
-    finally:
-        if budget_state is not None and budget_lock is not None:
-            with budget_lock:
-                budget_state["reserved"] = max(0.0, budget_state["reserved"] - EST_CALL_COST_USD)
-                if res_api and res_api.get("cost_usd"):
-                    budget_state["spent_run"] += float(res_api["cost_usd"])
+                        comp_mp4 = td_path / "comp.mp4"
+                        ok_comp = _make_compressed_mp4(local_mp4, comp_mp4)
+                        use_mp4 = comp_mp4 if ok_comp else local_mp4
+                        fetch_ms += int(round((time.time() - t_m0) * 1000))
+                        if use_mp4.stat().st_size > 19 * 1024 * 1024:
+                            fail_reason = "video_too_large_for_inline"
+                        else:
+                            modality = "compressed_video"
+                            b64 = base64.b64encode(use_mp4.read_bytes()).decode("ascii")
+                            vpart: dict = {"inlineData": {"mimeType": "video/mp4", "data": b64}}
+                            if offline_m["eff_cuts_per_10s"] >= 8.0:
+                                vpart["videoMetadata"] = {"fps": 2.0}
+                            prompt = _build_extraction_prompt(video_meta, modality)
+                            res_api = call_gemini_json(
+                                [vpart, {"text": prompt}],
+                                response_schema=FINGERPRINT_RESPONSE_SCHEMA,
+                                thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
+                            )
+        except subprocess.TimeoutExpired:
+            fetch_ms = max(fetch_ms, int(round((time.time() - t_prep0) * 1000)))
+            fail_reason = "local_preprocess_timeout"
+        except Exception as e:
+            fetch_ms = max(fetch_ms, int(round((time.time() - t_prep0) * 1000)))
+            fail_reason = f"preprocess_error:{type(e).__name__}"
 
-    total_ms = int(round((time.time() - t_start) * 1000))
-    if not res_api or not res_api["ok"]:
-        err_tag = (res_api or {}).get("error") or fail_reason or "gemini_api_failed"
-        short_reason = err_tag.split(":", 1)[0][:48]
-        ins = normalize_insight(None, modality="metadata_unwatched", fail_reason=short_reason)
-        stats.log_insight_event({
-            "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "error",
-            "modality": modality, "evidence_level": "metadata_unwatched", "risk_level": "unverified",
-            "fetch_ms": fetch_ms, "infer_ms": (res_api or {}).get("latency_ms", 0), "total_ms": total_ms,
-            "prompt_tokens": (res_api or {}).get("prompt_tokens", 0),
-            "output_tokens": (res_api or {}).get("output_tokens", 0),
-            "thoughts_tokens": (res_api or {}).get("thoughts_tokens", 0),
-            "cost_usd": (res_api or {}).get("cost_usd", 0.0),
-            "fail_reason": short_reason, "client": client,
+        total_ms = int(round((time.time() - t_start) * 1000))
+        if not res_api or not res_api["ok"]:
+            err_tag = (res_api or {}).get("error") or fail_reason or "gemini_api_failed"
+            short_reason = err_tag.split(":", 1)[0][:48] if not err_tag.startswith("preprocess_error:") else err_tag[:48]
+            ins = normalize_insight(None, modality="metadata_unwatched", fail_reason=short_reason)
+            stats.log_insight_event({
+                "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "error",
+                "modality": modality, "evidence_level": "metadata_unwatched", "risk_level": "unverified",
+                "fetch_ms": fetch_ms, "infer_ms": (res_api or {}).get("latency_ms", 0), "total_ms": total_ms,
+                "prompt_tokens": (res_api or {}).get("prompt_tokens", 0),
+                "output_tokens": (res_api or {}).get("output_tokens", 0),
+                "thoughts_tokens": (res_api or {}).get("thoughts_tokens", 0),
+                "cost_usd": (res_api or {}).get("cost_usd", 0.0),
+                "fail_reason": short_reason, "client": client,
+            }, reservation_token=res_tok)
+            res_tok = ""
+            return ins
+
+        eff_dur = (offline_m or {}).get("duration_s") or dur_hint
+        ins = normalize_insight(res_api["data"], modality=modality, duration_s=eff_dur, offline_metrics=offline_m)
+        card = build_compact_card(ins, title=title, platform=pf, duration_s=eff_dur)
+        ins["compact_card"] = card
+
+        # 持久化写入 SQLite 创意指纹库（跨搜索、跨会话复用）
+        stats.save_cached_insight({
+            "canonical_url": cu,
+            "model": config.GEMINI_MODEL,
+            "schema_ver": SCHEMA_VER,
+            "platform": pf,
+            "modality": modality,
+            "evidence_level": ins["evidence_level"],
+            "risk_level": ins["risk_level"],
+            "color_temp": ins["color_temperature"],
+            "lighting_key": ins["lighting_key"],
+            "pace": ins["pace"],
+            "primary_colors": ",".join(p["color_family"] for p in ins["palette"][:3]),
+            "style_tags": ",".join(ins["style_tags"]),
+            "content_forms": ",".join(ins["content_forms"]),
+            "category_actual": ins["category_actual"],
+            "compact_card": card,
+            "insight": ins,
+            "ttl_days": config.VIDEO_INSIGHT_CACHE_TTL_DAYS,
         })
+
+        stats.log_insight_event({
+            "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "api_ok",
+            "modality": modality, "evidence_level": ins["evidence_level"], "risk_level": ins["risk_level"],
+            "fetch_ms": fetch_ms, "infer_ms": res_api["latency_ms"], "total_ms": total_ms,
+            "prompt_tokens": res_api["prompt_tokens"], "output_tokens": res_api["output_tokens"],
+            "thoughts_tokens": res_api["thoughts_tokens"], "cost_usd": res_api["cost_usd"],
+            "fail_reason": "", "client": client,
+        }, reservation_token=res_tok)
+        res_tok = ""
         return ins
-
-    eff_dur = (offline_m or {}).get("duration_s") or dur_hint
-    ins = normalize_insight(res_api["data"], modality=modality, duration_s=eff_dur, offline_metrics=offline_m)
-    card = build_compact_card(ins, title=title, platform=pf)
-    ins["compact_card"] = card
-
-    # 持久化写入 SQLite 创意指纹库（跨搜索、跨会话复用）
-    stats.save_cached_insight({
-        "canonical_url": cu,
-        "model": config.GEMINI_MODEL,
-        "schema_ver": SCHEMA_VER,
-        "platform": pf,
-        "modality": modality,
-        "evidence_level": ins["evidence_level"],
-        "risk_level": ins["risk_level"],
-        "color_temp": ins["color_temperature"],
-        "lighting_key": ins["lighting_key"],
-        "pace": ins["pace"],
-        "primary_colors": ",".join(p["color_family"] for p in ins["palette"][:3]),
-        "style_tags": ",".join(ins["style_tags"]),
-        "content_forms": ",".join(ins["content_forms"]),
-        "category_actual": ins["category_actual"],
-        "compact_card": card,
-        "insight": ins,
-        "ttl_days": config.VIDEO_INSIGHT_CACHE_TTL_DAYS,
-    })
-
-    stats.log_insight_event({
-        "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "api_ok",
-        "modality": modality, "evidence_level": ins["evidence_level"], "risk_level": ins["risk_level"],
-        "fetch_ms": fetch_ms, "infer_ms": res_api["latency_ms"], "total_ms": total_ms,
-        "prompt_tokens": res_api["prompt_tokens"], "output_tokens": res_api["output_tokens"],
-        "thoughts_tokens": res_api["thoughts_tokens"], "cost_usd": res_api["cost_usd"],
-        "fail_reason": "", "client": client,
-    })
-    return ins
+    finally:
+        if res_tok:
+            stats.release_insight_budget(res_tok)
 
 
 def match_compact_fast(
@@ -955,19 +978,33 @@ def match_compact_fast(
 
     lines = []
     for idx, c in enumerate(eligible):
-        card = c.get("compact_card") or build_compact_card(c.get("insight") or {}, c.get("title", ""), c.get("platform", ""))
+        ins_obj = c.get("insight") or {}
+        dur_v = float(c.get("duration") or ins_obj.get("duration_s") or 0.0)
+        card = c.get("compact_card") or build_compact_card(ins_obj, c.get("title", ""), c.get("platform", ""), duration_s=dur_v)
         lines.append(f"[#{idx}] {card}")
 
     comp_str = "、".join((competitors or [])[:6]) or "无"
     prompt = (
-        f"你是广告创意参考匹配引擎。请根据用户模糊审美需求，从下方候选卡片中选出最契合的前 {min(top_k, len(eligible))} 条。\n"
-        f"【目标商品】{target_brand} {target_product}（品类：{target_category}；竞品：{comp_str}）\n"
+        f"你是广告创意参考精排与跨行业灵感匹配引擎（当前仅作离线/预置评估，不直接自动剔除主列表）。"
+        f"请根据用户模糊审美需求，对候选卡片按统一 0.0~10.0 十进制量纲严谨打分，选出前 {min(top_k, len(eligible))} 条。\n"
+        f"【目标商品】{target_brand} {target_product}（品类：{target_category}；同赛道直接竞品：{comp_str}）\n"
         f"【模糊创意需求】「{fuzzy_brief}」\n"
-        f"【规则】\n"
-        f"1. cand_idx 必须严格填写候选行开头的整数编号（0 到 {len(eligible) - 1}）。\n"
-        f"2. 样片、无品牌空镜素材、含台标片只要真实视觉风格/镜头/节奏高度契合需求，正常给予高分推荐。\n"
-        f"3. 不设跨行业强制比例：本品/竞品/同品类契合归 direct_reference；跨行业仅在确有强迁移价值时归 cross_industry_inspiration。\n"
-        f"4. 若某候选状态为“未看片(仅元数据)”或“仅封面弱核验”，evidence_timestamps 必须填 []，严禁编造时间点！\n\n"
+        f"【严格评分量纲与分层铁律（对齐实验验证方案，严禁 1-5 分制，严禁无差别打满分 10）】\n"
+        f"1. 槽位约束：cand_idx 必须严格填写候选行开头的整数编号（0 到 {len(eligible) - 1}）。\n"
+        f"2. product_relevance（0.0~10.0 实体相关性，严禁被审美匹配度带偏）：\n"
+        f"   - own_product：8.5~9.8；same_brand_other_line / direct_competitor：7.5~9.0；same_category：6.5~8.4；\n"
+        f"   - cross_industry（跨行业/跨大类，如吹风机之于咖啡、碳酸饮料之于家电/冲煮咖啡）：product_relevance 必须 <= 3.0！\n"
+        f"3. creative_match（0.0~10.0 纯视觉/镜头/节奏契合度，必须拉开梯度）：\n"
+        f"   - 8.2~9.6：需求中的核心色彩、光影、镜头类型（如 macro/slow_motion/pouring_or_liquid）与节奏在卡片中有明确实证；\n"
+        f"   - 6.0~7.9：主调性相近但缺少部分细节要素；\n"
+        f"   - <= 5.2：核心形式或影调不符（例如需求要微距液体慢动作但该片是长剧情人物片且无微距液体镜头；或需求要暗调电影感但该片为高调明亮快切）；\n"
+        f"   - 样片(spec_or_portfolio)、无品牌空镜(stock_footage)、含台标片只要真实画面特征高度契合，正常给高 creative_match。\n"
+        f"4. 分层门槛（不设跨行业硬配额）：\n"
+        f"   - direct_reference：entity_relation != 'cross_industry' 且 product_relevance >= 6.0 且 creative_match >= 6.5；\n"
+        f"   - cross_industry_inspiration：entity_relation == 'cross_industry' 且 creative_match >= 7.0 且 transferability >= 6.5；\n"
+        f"   - 其余一律标 not_recommended。\n"
+        f"5. rank_score（0.0~10.0，保留1位小数）：约 0.6*creative_match + 0.3*transferability + 0.1*product_relevance（direct_reference 可微加 0.3），必须体现候选间真实差距。\n"
+        f"6. 反幻觉：若候选状态为“未看片(仅元数据)”或“仅封面弱核验”，evidence_timestamps 必须填 []，creative_match <= 5.0！\n\n"
         + "\n".join(lines)
     )
 
@@ -995,27 +1032,47 @@ def match_compact_fast(
         seen_idx.add(idx)
         orig = eligible[idx]
         ev_lvl = orig.get("evidence_level") or (orig.get("insight") or {}).get("evidence_level") or "metadata_unwatched"
-        # 二次护栏：未看片或单帧封面条目强制抹除模型可能残留的任何时间戳
         if ev_lvl in ("metadata_unwatched", "cover_only"):
             valid_ts = []
         else:
             valid_ts = [t for t in (r.get("evidence_timestamps") or []) if isinstance(t, str) and mmss_re.match(t.strip())][:3]
 
-        prod_rel = max(0, min(10, int(r.get("product_relevance") or 0)))
-        cre_match = max(0, min(10, int(r.get("creative_match") or 0)))
-        trans = max(0, min(10, int(r.get("transferability") or 0)))
-        tier = r.get("recommendation_tier")
+        ent_rel = str(r.get("entity_relation") or "cross_industry")
+        prod_rel = round(max(0.0, min(10.0, float(r.get("product_relevance") or 0.0))), 1)
+        cre_match = round(max(0.0, min(10.0, float(r.get("creative_match") or 0.0))), 1)
+        trans = round(max(0.0, min(10.0, float(r.get("transferability") or 0.0))), 1)
+        raw_tier = str(r.get("recommendation_tier") or "not_recommended")
         raw_rs = max(0.0, min(10.0, float(r.get("rank_score") or 0.0)))
-        # 一致性护栏：防止 not_recommended 条目出现虚高 rank_score 倒挂排在可推荐候选之前
-        if tier == "not_recommended":
-            rs = round(min(raw_rs, (prod_rel + cre_match + trans) / 3.0, 4.5), 2)
+
+        # 确定性物理边界校准：跨行业商品相关性硬封顶 <=3.0；未看片创意分硬封顶 <=5.0
+        if ent_rel == "cross_industry":
+            prod_rel = min(prod_rel, 3.0)
+        if ev_lvl == "metadata_unwatched":
+            cre_match = min(cre_match, 5.0)
+            trans = min(trans, 5.0)
+
+        # 严格对齐实验方案分层准入条件
+        if ent_rel == "cross_industry":
+            tier = ("cross_industry_inspiration"
+                    if (cre_match >= 7.0 and trans >= 6.5 and raw_tier != "not_recommended")
+                    else "not_recommended")
         else:
-            rs = round(min(raw_rs, max(prod_rel, cre_match, trans) + 0.5), 2)
+            tier = ("direct_reference"
+                    if (prod_rel >= 6.0 and cre_match >= 6.5 and raw_tier != "not_recommended")
+                    else "not_recommended")
+
+        formula_rs = 0.60 * cre_match + 0.30 * trans + 0.10 * prod_rel + (0.30 if tier == "direct_reference" else 0.0)
+        if tier == "not_recommended":
+            rs = round(min(raw_rs if raw_rs > 0 else formula_rs, formula_rs, 5.4), 2)
+        elif abs(raw_rs - formula_rs) <= 1.2:
+            rs = round(min(10.0, 0.5 * raw_rs + 0.5 * formula_rs), 2)
+        else:
+            rs = round(min(10.0, formula_rs), 2)
 
         out_items.append({
             "id": orig.get("id") or orig.get("canonical_url") or orig.get("url"),
             "url": orig.get("url", ""),
-            "entity_relation": r.get("entity_relation"),
+            "entity_relation": ent_rel,
             "product_relevance": prod_rel,
             "creative_match": cre_match,
             "transferability": trans,
@@ -1026,7 +1083,7 @@ def match_compact_fast(
             "transfer_suggestion": scrub(str(r.get("transfer_suggestion") or "").strip()[:80]),
         })
 
-    out_items.sort(key=lambda x: (x["recommendation_tier"] != "not_recommended", x["rank_score"]), reverse=True)
+    out_items.sort(key=lambda x: (x["recommendation_tier"] != "not_recommended", x["rank_score"], x["creative_match"]), reverse=True)
     return {
         "ok": True,
         "cost_usd": res["cost_usd"],
@@ -1108,22 +1165,17 @@ def process_run_insights(
     if not run_dir.is_relative_to(config.RUNS_DIR.resolve()) or not (run_dir / "result.json").is_file():
         raise FileNotFoundError("找不到该次检索记录")
 
+    if config.VIDEO_INSIGHT_MODE == "off":
+        return {"run_id": run_id, "skipped": "mode_off"}
+
     result = pipeline._load_raw(run_id)
     if result.get("eval_run"):
         return {"run_id": run_id, "skipped": "eval_run"}
 
     who = str(result.get("client") or "").strip()
-    run_cap = config.VIDEO_INSIGHT_RUN_BUDGET_USD if budget_usd is None else float(budget_usd)
-    already_run = stats.insight_spent_for_run(run_id)
-    spent_today = stats.insight_spent_today()
-    budget_lock = threading.Lock()
-    budget_state = {
-        "spent_run": already_run,
-        "spent_day": max(0.0, spent_today - already_run),
-        "reserved": 0.0,
-        "run_cap": run_cap,
-        "day_cap": config.VIDEO_INSIGHT_DAILY_BUDGET_USD,
-    }
+    run_cap = (min(max(0.0, float(budget_usd)), config.VIDEO_INSIGHT_RUN_BUDGET_USD)
+               if budget_usd is not None else config.VIDEO_INSIGHT_RUN_BUDGET_USD)
+    day_cap = config.VIDEO_INSIGHT_DAILY_BUDGET_USD
 
     selected, overflow = select_priority_candidates(result, max_items=max_items)
     if progress:
@@ -1145,7 +1197,7 @@ def process_run_insights(
             ex.submit(
                 analyze_video_candidate, v,
                 run_id=run_id, run_dir=run_dir, client=who,
-                budget_state=budget_state, budget_lock=budget_lock,
+                run_cap=run_cap, day_cap=day_cap,
             ): v
             for v in selected
         }
@@ -1182,10 +1234,9 @@ def process_run_insights(
 
 
 def enqueue_run_insights(run_id: str, *, title: str = "", client: str = "",
-                         max_items: int | None = None, budget_usd: float | None = None,
-                         force: bool = False) -> str | None:
-    """将某次检索提交至独立异步队列 video-insight（自动防重入，不阻塞主流程）。"""
-    if not force and (config.VIDEO_INSIGHT_MODE == "off" or not config.GEMINI_API_KEY):
+                         max_items: int | None = None, budget_usd: float | None = None) -> str | None:
+    """将某次检索提交至独立异步队列 video-insight（严格尊重 VIDEO_INSIGHT_MODE=off 紧急熔断，自动防重入）。"""
+    if config.VIDEO_INSIGHT_MODE == "off" or not config.GEMINI_API_KEY:
         return None
     rid = (run_id or "").strip()
     if not rid:

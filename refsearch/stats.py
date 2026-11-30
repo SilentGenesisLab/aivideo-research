@@ -1,5 +1,6 @@
 """数据看板：接口调用日志（SQLite）、全部检索结果的视频库索引、概览统计。"""
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -103,6 +104,9 @@ def init():
             fetch_ms INTEGER, infer_ms INTEGER, total_ms INTEGER,
             prompt_tokens INTEGER, output_tokens INTEGER, thoughts_tokens INTEGER,
             cost_usd REAL, fail_reason TEXT, client TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS video_insight_reservations (
+            token TEXT PRIMARY KEY, run_id TEXT, day TEXT,
+            reserved_usd REAL, exp_ts REAL)""")
         # 老库补列
         for tbl, col in (("page_searches", "sites_dropped_filter INTEGER"),
                          ("page_searches", "sites_rate_limited INTEGER"),
@@ -129,6 +133,8 @@ def init():
         c.execute("CREATE INDEX IF NOT EXISTS idx_vie_ts ON video_insight_events(ts)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_vie_run ON video_insight_events(run_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_vie_day ON video_insight_events(day)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vir_run ON video_insight_reservations(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vir_day ON video_insight_reservations(day)")
         now_ts = time.time()
         c.execute("DELETE FROM page_searches WHERE ts < ?", (cutoff,))
         c.execute("DELETE FROM page_search_sites WHERE ts < ?", (cutoff,))
@@ -138,6 +144,7 @@ def init():
         c.execute("DELETE FROM feedback_items WHERE updated_ts < ?", (cutoff,))
         c.execute("DELETE FROM video_insights WHERE expires_ts < ?", (now_ts,))
         c.execute("DELETE FROM video_insight_events WHERE ts < ?", (cutoff,))
+        c.execute("DELETE FROM video_insight_reservations WHERE exp_ts < ?", (now_ts,))
         _inited_db = str(DB)
         _last_prune = now_ts
 
@@ -725,14 +732,94 @@ def save_cached_insight(row: dict) -> None:
         print(f"[stats] save_cached_insight 写入失败：{e}", file=sys.stderr)
 
 
-def log_insight_event(ev: dict) -> None:
-    """记录单条视频的多模态分析遥测事件（含缓存命中、API调用、受限跳过、预算熔断、失败原因与拆分耗时）。"""
+def reserve_insight_budget(
+    run_id: str,
+    est_usd: float,
+    run_cap: float,
+    day_cap: float,
+    ttl_s: float = 300.0,
+) -> tuple[bool, str, str]:
+    """跨任务、跨进程 SQLite BEGIN IMMEDIATE 原子预算预留护栏：
+    同时强约束单轮上限 run_cap 与全局日上限 day_cap（严禁首条越界绕过），并自动清理超时残留槽位。
+    返回 (ok, reject_reason, reservation_token)。"""
+    rid = (run_id or "").strip()
+    est = max(0.0, float(est_usd))
+    if run_cap <= 0.0 or est > run_cap + 1e-9:
+        return False, "run_budget_reached", ""
+    if day_cap <= 0.0 or est > day_cap + 1e-9:
+        return False, "daily_budget_reached", ""
+
     now = time.time()
     day = time.strftime("%Y-%m-%d", time.localtime(now))
-    who = str(ev.get("client") or "").strip() or WEB
+    tok = f"{rid}:{now:.6f}:{os.urandom(4).hex()}"
+    _ensure_init()
+    with _lock:
+        c = sqlite3.connect(DB, timeout=15, isolation_level=None)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("DELETE FROM video_insight_reservations WHERE exp_ts < ?", (now,))
+            if rid:
+                spent_run = float(c.execute(
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) FROM video_insight_events WHERE run_id = ?", (rid,)
+                ).fetchone()[0] or 0.0)
+                res_run = float(c.execute(
+                    "SELECT COALESCE(SUM(reserved_usd), 0.0) FROM video_insight_reservations WHERE run_id = ?", (rid,)
+                ).fetchone()[0] or 0.0)
+                if spent_run + res_run + est > run_cap + 1e-9:
+                    c.execute("COMMIT")
+                    return False, "run_budget_reached", ""
+
+            spent_day = float(c.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM video_insight_events WHERE day = ?", (day,)
+            ).fetchone()[0] or 0.0)
+            res_day = float(c.execute(
+                "SELECT COALESCE(SUM(reserved_usd), 0.0) FROM video_insight_reservations WHERE day = ?", (day,)
+            ).fetchone()[0] or 0.0)
+            if spent_day + res_day + est > day_cap + 1e-9:
+                c.execute("COMMIT")
+                return False, "daily_budget_reached", ""
+
+            c.execute(
+                "INSERT INTO video_insight_reservations (token, run_id, day, reserved_usd, exp_ts) VALUES (?,?,?,?,?)",
+                (tok, rid, day, est, now + ttl_s),
+            )
+            c.execute("COMMIT")
+            return True, "", tok
+        except Exception as e:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            print(f"[stats] reserve_insight_budget 异常：{e}", file=sys.stderr)
+            return False, "budget_lock_error", ""
+        finally:
+            c.close()
+
+
+def release_insight_budget(token: str) -> None:
+    """幂等释放尚未被 log_insight_event 消费的预算预留槽位。"""
+    tok = (token or "").strip()
+    if not tok:
+        return
     try:
         _ensure_init()
         with _lock, _conn() as c:
+            c.execute("DELETE FROM video_insight_reservations WHERE token = ?", (tok,))
+    except sqlite3.Error:
+        pass
+
+
+def log_insight_event(ev: dict, *, reservation_token: str = "") -> None:
+    """记录单条视频的多模态分析遥测事件（若附带 reservation_token 则在同一事务内原子核销预留槽位）。"""
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    who = str(ev.get("client") or "").strip() or WEB
+    tok = (reservation_token or "").strip()
+    try:
+        _ensure_init()
+        with _lock, _conn() as c:
+            if tok:
+                c.execute("DELETE FROM video_insight_reservations WHERE token = ?", (tok,))
             c.execute(
                 """INSERT INTO video_insight_events (
                        ts, day, run_id, canonical_url, platform, status, modality,

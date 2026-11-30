@@ -54,9 +54,6 @@ def _load_dotenv(path: Path) -> None:
 
 
 _load_dotenv(ROOT / ".env")
-# Worktree 独立开发或测试环境下，若当前目录无 .env 但主仓库根目录存在 .env，仅补齐未显式设置的变量
-if not (ROOT / ".env").exists() and len(ROOT.parents) >= 2 and (ROOT.parents[1] / ".env").is_file():
-    _load_dotenv(ROOT.parents[1] / ".env")
 
 # 时区：所有显示和记录的时间统一用东八区，不随服务器/容器时区变化。
 # 默认用 POSIX 写法 CST-8（不依赖系统装 tzdata，精简镜像里也生效）；可用 APP_TZ 改成别的，如 Asia/Tokyo
@@ -271,6 +268,8 @@ GEMINI_PRICE_OUT_PER_1M = _env_float("GEMINI_PRICE_OUT_PER_1M", 3.75, lo=0.0, hi
 
 _RAW_INSIGHT_MODE = (os.environ.get("VIDEO_INSIGHT_MODE") or "shadow").strip().lower()
 VIDEO_INSIGHT_MODE = _RAW_INSIGHT_MODE if _RAW_INSIGHT_MODE in ("off", "shadow", "assist") else "shadow"
+VIDEO_INSIGHT_TRIAL_TOKEN = os.environ.get("VIDEO_INSIGHT_TRIAL_TOKEN", "")
+VIDEO_INSIGHT_API_V1 = os.environ.get("VIDEO_INSIGHT_API_V1", "").strip() == "1"
 VIDEO_INSIGHT_WORKERS = _env_int("VIDEO_INSIGHT_WORKERS", 2, lo=1, hi=8)
 VIDEO_INSIGHT_CONCURRENCY = _env_int("VIDEO_INSIGHT_CONCURRENCY", 2, lo=1, hi=6)
 VIDEO_INSIGHT_MAX_PER_RUN = _env_int("VIDEO_INSIGHT_MAX_PER_RUN", 15, lo=1, hi=50)

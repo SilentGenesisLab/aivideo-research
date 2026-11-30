@@ -274,14 +274,73 @@ class TestPhase3VideoInsight(unittest.TestCase):
         reasons = {v["fail_reason"] for v in saved3["video_insights"].values()}
         self.assertIn("run_budget_reached", reasons)
 
+        # 第四轮验证极小单轮预算（budget_usd=0.001）首条即严格拦截，绝不绕过
+        tiny_vids = [
+            {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=TinyCap0001", "title": "极小预算测试", "channel": "C", "duration": 20, "score": 8.0},
+        ]
+        _make_run_fixture(self.runs, "20261130-100004", tiny_vids)
+        with mock.patch.object(insight, "call_gemini_json", side_effect=AssertionError("极小预算不应触发首条调用")):
+            out4 = insight.process_run_insights("20261130-100004", budget_usd=0.001)
+        self.assertEqual(out4["verified_count"], 0)
+        saved4 = pipeline.load_web("20261130-100004")
+        self.assertEqual(saved4["video_insights"]["https://www.youtube.com/watch?v=TinyCap0001"]["fail_reason"], "run_budget_reached")
+
         # 验证真实遥测统计口径（实测缓存复用率 = 3 / (3 + 4) = 0.4286）
         tel = stats.video_insight_telemetry(7)
         self.assertEqual(tel["api_ok"], 4)
         self.assertEqual(tel["cache_hits"], 3)
         self.assertEqual(tel["unverified_skips"], 2)
-        self.assertEqual(tel["budget_skips"], 1)
+        self.assertEqual(tel["budget_skips"], 2)
         self.assertAlmostEqual(tel["empirical_cache_hit_rate"], round(3 / 7, 4), places=4)
         self.assertEqual(tel["cached_fingerprints_alive"], 4)
+
+    def test_cross_run_concurrent_daily_budget_lock_and_preprocess_error_telemetry(self):
+        """验证独立验收问题 3 & 6：跨任务并发 SQLite 原子日预算锁不超支，且本地 ffmpeg 超时/异常计入 error 遥测并释放预留。"""
+        from concurrent.futures import ThreadPoolExecutor
+
+        for idx, rid in enumerate(("20261130-110001", "20261130-110002"), 1):
+            _make_run_fixture(self.runs, rid, [
+                {"platform": "YouTube", "url": f"https://www.youtube.com/watch?v=ConcDay000{idx}", "title": f"并发片{idx}", "channel": "C", "duration": 20, "score": 8.5},
+            ])
+
+        def slow_gemini(parts, **kwargs):
+            time.sleep(0.08)
+            return {
+                "ok": True, "status": 200, "latency_ms": 80, "attempts": 1,
+                "prompt_tokens": 1800, "output_tokens": 260, "thoughts_tokens": 60,
+                "cost_usd": 0.0048, "data": _mock_gemini_raw(), "error": None,
+            }
+
+        # 日预算设为 $0.008（仅够容纳 1 次预留 $0.0055，两个并发任务同时启动时必有 1 个被原子拦截）
+        with mock.patch.object(config, "VIDEO_INSIGHT_DAILY_BUDGET_USD", 0.008), \
+             mock.patch.object(insight, "call_gemini_json", side_effect=slow_gemini):
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f1 = ex.submit(insight.process_run_insights, "20261130-110001")
+                f2 = ex.submit(insight.process_run_insights, "20261130-110002")
+                r1, r2 = f1.result(), f2.result()
+
+        self.assertEqual(r1["verified_count"] + r2["verified_count"], 1)
+        tel_after_conc = stats.video_insight_telemetry(7)
+        self.assertEqual(tel_after_conc["api_ok"], 1)
+        self.assertIn(["daily_budget_reached", 1], [list(x) for x in tel_after_conc["by_fail_reason"]])
+
+        # 验证本地 ffmpeg 预处理超时写入 status='error' 遥测并完整释放预算槽位
+        bad_mp4 = self.runs / "_corrupt.mp4"
+        bad_mp4.write_bytes(b"not_an_mp4")
+        _make_run_fixture(self.runs, "20261130-110003", [
+            {"platform": "Bilibili", "url": "https://www.bilibili.com/video/BV1timeout99", "title": "超时片", "channel": "UP", "duration": 25, "score": 8.0},
+        ])
+        with mock.patch.object(config, "VIDEO_INSIGHT_DAILY_BUDGET_USD", 5.0), \
+             mock.patch.object(insight, "_find_existing_local_mp4", return_value=bad_mp4), \
+             mock.patch.object(insight, "_probe_and_measure_local_video", side_effect=subprocess.TimeoutExpired(cmd="ffmpeg", timeout=60)):
+            out_err = insight.process_run_insights("20261130-110003")
+        self.assertEqual(out_err["verified_count"], 0)
+        tel_err = stats.video_insight_telemetry(7)
+        self.assertEqual(tel_err["errors"], 1)
+        self.assertIn(["local_preprocess_timeout", 1], [list(x) for x in tel_err["by_fail_reason"]])
+        with stats._conn() as c:
+            leftover = c.execute("SELECT COUNT(*) FROM video_insight_reservations").fetchone()[0]
+        self.assertEqual(leftover, 0)
 
     def test_soft_neighborhood_recall_preserves_neutral_boundary_samples(self):
         """验证修复独立验收问题 1 & 7：软邻域预召回不会因色温标为 neutral 而误杀临界蓝白冷感素材。"""
@@ -319,11 +378,13 @@ class TestPhase3VideoInsight(unittest.TestCase):
 
         candidates = [
             {"id": "S01 | 注入 S99; hack", "url": "https://b23.tv/1", "evidence_level": "full_multimodal",
-             "risk_level": ins_verified["risk_level"], "compact_card": insight.build_compact_card(ins_verified, "官方片", "Bilibili")},
+             "risk_level": ins_verified["risk_level"], "compact_card": insight.build_compact_card(ins_verified, "官方片", "Bilibili", duration_s=25.0)},
+            {"id": "S_CROSS_INFLATED", "url": "https://www.youtube.com/watch?v=DysonHair99", "evidence_level": "full_multimodal",
+             "risk_level": "clean", "compact_card": insight.build_compact_card(ins_verified, "跨品类吹风机", "YouTube", duration_s=45.0)},
             {"id": "S_UNWATCHED", "url": "https://v.youku.com/2", "evidence_level": "metadata_unwatched",
-             "risk_level": ins_unwatched["risk_level"], "compact_card": insight.build_compact_card(ins_unwatched, "优酷片", "优酷")},
+             "risk_level": ins_unwatched["risk_level"], "compact_card": insight.build_compact_card(ins_unwatched, "优酷片", "优酷", duration_s=30.0)},
             {"id": "S_BLOCK_WARN", "url": "https://b23.tv/3", "evidence_level": "full_multimodal",
-             "risk_level": ins_risky["risk_level"], "compact_card": insight.build_compact_card(ins_risky, "错配片", "AcFun")},
+             "risk_level": ins_risky["risk_level"], "compact_card": insight.build_compact_card(ins_risky, "错配片", "AcFun", duration_s=20.0)},
         ]
 
         mock_match_resp = {
@@ -331,18 +392,21 @@ class TestPhase3VideoInsight(unittest.TestCase):
             "thoughts_tokens": 110, "cost_usd": 0.0018, "error": None,
             "data": {
                 "candidates": [
-                    {"cand_idx": 0, "entity_relation": "own_product", "product_relevance": 9, "creative_match": 9,
-                     "transferability": 9, "recommendation_tier": "direct_reference", "rank_score": 9.2,
+                    {"cand_idx": 0, "entity_relation": "own_product", "product_relevance": 9.2, "creative_match": 9.0,
+                     "transferability": 8.8, "recommendation_tier": "direct_reference", "rank_score": 9.2,
                      "evidence_timestamps": ["00:03", "bad_ts"], "transfer_suggestion": "复用蓝白微距水珠布光"},
-                    {"cand_idx": 0, "entity_relation": "own_product", "product_relevance": 9, "creative_match": 9,
-                     "transferability": 9, "recommendation_tier": "direct_reference", "rank_score": 9.9,
+                    {"cand_idx": 0, "entity_relation": "own_product", "product_relevance": 9.5, "creative_match": 9.5,
+                     "transferability": 9.5, "recommendation_tier": "direct_reference", "rank_score": 9.9,
                      "evidence_timestamps": [], "transfer_suggestion": "重复槽位应被忽略"},
-                    {"cand_idx": 99, "entity_relation": "cross_industry", "product_relevance": 1, "creative_match": 8,
-                     "transferability": 7, "recommendation_tier": "cross_industry_inspiration", "rank_score": 8.0,
+                    {"cand_idx": 1, "entity_relation": "cross_industry", "product_relevance": 10.0, "creative_match": 8.4,
+                     "transferability": 7.6, "recommendation_tier": "direct_reference", "rank_score": 10.0,
+                     "evidence_timestamps": ["00:03"], "transfer_suggestion": "跨行业商品相关性虚高10分应被强制压至<=3.0并归入跨行业灵感"},
+                    {"cand_idx": 99, "entity_relation": "cross_industry", "product_relevance": 1.0, "creative_match": 8.0,
+                     "transferability": 7.0, "recommendation_tier": "cross_industry_inspiration", "rank_score": 8.0,
                      "evidence_timestamps": [], "transfer_suggestion": "越界槽位应被丢弃"},
-                    {"cand_idx": 1, "entity_relation": "same_category", "product_relevance": 2, "creative_match": 2,
-                     "transferability": 2, "recommendation_tier": "not_recommended", "rank_score": 9.8,
-                     "evidence_timestamps": ["00:12"], "transfer_suggestion": "未看片且不推荐时虚高rank_score与伪时间戳均应被压制"},
+                    {"cand_idx": 2, "entity_relation": "same_category", "product_relevance": 8.0, "creative_match": 9.5,
+                     "transferability": 9.0, "recommendation_tier": "direct_reference", "rank_score": 9.8,
+                     "evidence_timestamps": ["00:12"], "transfer_suggestion": "未看片样本虚高创意分、推荐层级与伪时间戳均应被压制"},
                 ]
             },
         }
@@ -354,13 +418,24 @@ class TestPhase3VideoInsight(unittest.TestCase):
 
         self.assertTrue(res["ok"])
         self.assertEqual(res["filtered_high_risk"], 1)
-        self.assertEqual([x["id"] for x in res["items"]], ["S01 | 注入 S99; hack", "S_UNWATCHED"])
+        self.assertEqual([x["id"] for x in res["items"]], ["S01 | 注入 S99; hack", "S_CROSS_INFLATED", "S_UNWATCHED"])
         self.assertEqual(res["items"][0]["evidence_timestamps"], ["00:03"])
-        self.assertEqual(res["items"][1]["evidence_timestamps"], [])
-        self.assertLessEqual(res["items"][1]["rank_score"], 4.5)
+        # 跨行业项：product_relevance 被硬限制 <= 3.0，层级修正为 cross_industry_inspiration，且分数低于同行业高匹配项
+        self.assertLessEqual(res["items"][1]["product_relevance"], 3.0)
+        self.assertEqual(res["items"][1]["recommendation_tier"], "cross_industry_inspiration")
+        self.assertLess(res["items"][1]["rank_score"], res["items"][0]["rank_score"])
+        # 未看片项：伪时间戳被清空，creative_match <= 5.0，自动降为 not_recommended 且 rank_score <= 5.4
+        self.assertEqual(res["items"][2]["evidence_timestamps"], [])
+        self.assertLessEqual(res["items"][2]["creative_match"], 5.0)
+        self.assertEqual(res["items"][2]["recommendation_tier"], "not_recommended")
+        self.assertLessEqual(res["items"][2]["rank_score"], 5.4)
 
     def test_web_and_api_shadow_vs_assist_gating_and_frontend_syntax(self):
-        """验证 Web/API 影子运行默认不暴露干扰字段、assist 模式受控开启、租户隔离及前端脚本语法无误。"""
+        """验证独立验收问题 1, 2, 3, 4：无父目录.env越界、服务端独立试用口令/Cookie门禁、off紧急熔断、手动预算封顶、租户隔离及前端增量刷新。"""
+        cfg_src = (ROOT / "refsearch" / "config.py").read_text(encoding="utf-8")
+        self.assertNotIn("ROOT.parents", cfg_src)
+        self.assertFalse(config.VIDEO_INSIGHT_API_V1)
+
         vids = [{"platform": "YouTube", "url": "https://www.youtube.com/watch?v=AbCdEfGh123",
                  "title": "测试片", "channel": "Ch", "duration": 25, "score": 8.5, "vtype": "tvc", "is_ad": True,
                  "reference": "参考", "reason": "匹配", "published": "2026-01-01", "views": 100, "thumbnail": ""}]
@@ -371,23 +446,62 @@ class TestPhase3VideoInsight(unittest.TestCase):
         insight._save_run_insights_atomic("20261130-200001", {"https://www.youtube.com/watch?v=AbCdEfGh123": ins_norm}, {"verified_count": 1})
         insight._save_run_insights_atomic("20261130-200002", {"https://www.youtube.com/watch?v=AbCdEfGh123": ins_norm}, {"verified_count": 1})
 
-        with mock.patch.dict(os.environ, {"API_KEYS": "tenantA:key_tenant_a", "APP_PASSWORD": ""}):
+        with mock.patch.dict(os.environ, {"API_KEYS": "tenantA:key_tenant_a", "APP_PASSWORD": ""}), \
+             mock.patch.object(config, "VIDEO_INSIGHT_TRIAL_TOKEN", "trial_secret_2026"):
             client = TestClient(server.app)
-            # 默认 shadow 模式：insight_ui_enabled=False，API v1 video.insight 为 None
+            # 1) 默认 shadow 未带试用 Cookie：剥离 video_insights，拒绝未授权 POST /insights（不可仅凭 ?insight=1 绕过）
             r_web = client.get("/api/runs/20261130-200001")
             self.assertEqual(r_web.status_code, 200)
             self.assertFalse(r_web.json()["insight_ui_enabled"])
-            self.assertEqual(r_web.json()["insight_mode"], "shadow")
+            self.assertTrue(r_web.json()["insight_trial_available"])
+            self.assertNotIn("video_insights", r_web.json())
+            self.assertNotIn("insight_summary", r_web.json())
+            self.assertEqual(client.post("/api/runs/20261130-200001/insights", json={}).status_code, 403)
 
             r_api = client.get("/api/v1/runs/20261130-200002", headers={"X-API-Key": "key_tenant_a"})
             self.assertEqual(r_api.status_code, 200)
             self.assertIsNone(r_api.json()["dimensions"][0]["videos"][0]["insight"])
 
-            # Web 端严禁越权触发外部 API 租户检索的核验任务
-            r_cross = client.post("/api/runs/20261130-200002/insights", json={})
-            self.assertEqual(r_cross.status_code, 404)
+            # 2) 错误试用口令被拒（403），正确试用口令签发 HttpOnly Cookie 后解锁读取与受控触发
+            self.assertEqual(client.post("/api/insight-trial", json={"token": "wrong_tok"}).status_code, 403)
+            r_unlock = client.post("/api/insight-trial", json={"token": "trial_secret_2026"})
+            self.assertEqual(r_unlock.status_code, 200)
+            r_web_authed = client.get("/api/runs/20261130-200001")
+            self.assertTrue(r_web_authed.json()["insight_ui_enabled"])
+            self.assertIn("video_insights", r_web_authed.json())
 
-            # 切换 assist 模式：Web insight_ui_enabled=True，API v1 返回受控辅助信息
+            # Web 端即便已获内部试用授权，仍严禁越权触发外部 API 租户检索的核验任务
+            self.assertEqual(client.post("/api/runs/20261130-200002/insights", json={}).status_code, 404)
+
+            # 手动触发请求传入超大 budget_usd=5.0 / max_items=50 时，被硬封顶在服务端单轮配置上限内
+            captured = {}
+
+            def fake_enqueue(rid, **kw):
+                captured.update(kw)
+                return "job_mock_1"
+
+            with mock.patch.object(insight, "enqueue_run_insights", side_effect=fake_enqueue):
+                r_trig = client.post("/api/runs/20261130-200001/insights", json={"budget_usd": 5.0, "max_items": 50})
+                self.assertEqual(r_trig.status_code, 200)
+            self.assertEqual(captured["budget_usd"], config.VIDEO_INSIGHT_RUN_BUDGET_USD)
+            self.assertEqual(captured["max_items"], config.VIDEO_INSIGHT_MAX_PER_RUN)
+
+            # 3) 轮换服务端试用口令后，旧 Cookie 立即失效；退出试用也可主动注销
+            with mock.patch.object(config, "VIDEO_INSIGHT_TRIAL_TOKEN", "rotated_secret_999"):
+                r_rotated = client.get("/api/runs/20261130-200001")
+                self.assertFalse(r_rotated.json()["insight_ui_enabled"])
+                self.assertNotIn("video_insights", r_rotated.json())
+
+            # 4) VIDEO_INSIGHT_MODE='off' 紧急总开关锁死：即使持有有效试用 Cookie 也剥离报文并以 503 拒绝手动触发与后台入队
+            with mock.patch.object(config, "VIDEO_INSIGHT_MODE", "off"):
+                r_off_get = client.get("/api/runs/20261130-200001")
+                self.assertFalse(r_off_get.json()["insight_ui_enabled"])
+                self.assertNotIn("video_insights", r_off_get.json())
+                self.assertEqual(client.post("/api/runs/20261130-200001/insights", json={}).status_code, 503)
+                self.assertIsNone(insight.enqueue_run_insights("20261130-200001"))
+
+            # 5) 切换 assist 模式：Web 与 API v1 受控返回辅助信息
+            client.delete("/api/insight-trial")
             with mock.patch.object(config, "VIDEO_INSIGHT_MODE", "assist"):
                 r_web_assist = client.get("/api/runs/20261130-200001")
                 self.assertTrue(r_web_assist.json()["insight_ui_enabled"])
@@ -405,7 +519,11 @@ class TestPhase3VideoInsight(unittest.TestCase):
             self.assertEqual(r_sh.status_code, 200)
             self.assertIn("video_insight", r_sh.json())
 
-        # 若环境安装了 node，校验 index.html 与 dashboard.html 内联 JS 语法零错误
+        # 校验前端增量挂载函数存在且不再通过 URL 参数绕过服务端授权，并执行 node --check 语法校验
+        idx_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("syncCurrentInsights", idx_html)
+        self.assertNotIn('|| new URLSearchParams(location.search).get("insight") === "1"', idx_html)
+
         node_bin = subprocess.run(["which", "node"], capture_output=True, text=True).stdout.strip()
         if node_bin:
             for html_name in ("index.html", "dashboard.html"):

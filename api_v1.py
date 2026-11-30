@@ -467,7 +467,8 @@ def _search_job(spec: dict) -> str:
                                   extra={"client": who, "external_id": ext_id}, query=query, query_type=qtype, **spec["opts"])
         if image and spec.get("cleanup"):
             image.unlink(missing_ok=True)
-        insight.enqueue_run_insights(res["run_id"], title=spec["title"], client=who)
+        if config.VIDEO_INSIGHT_API_V1:
+            insight.enqueue_run_insights(res["run_id"], title=spec["title"], client=who)
         return res
 
     return tasks.submit("search", spec["title"], work,
