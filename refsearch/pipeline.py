@@ -71,19 +71,23 @@ def load_partial(run_id: str, *, web_only: bool = False) -> dict | None:
     return data
 
 
-# 依赖外部凭证/出口的来源不参与默认检索：gads 限流紧、meta_ads 需要 access token。
-# 显式传 sources 时仍可调用。
+# 依赖外部凭证/出口或长期零召回的必应代搜渠道不参与默认检索；保留键名确保显式传 sources 时 100% 兼容。
+NON_DEFAULT_SOURCES = frozenset({
+    "gads", "tencent", "iqiyi", "ispot", "adsoftheworld", "adweek", "culturepub",
+})
 DEFAULT_SOURCES = tuple(
-    k for k in SOURCES if k != "gads" and (k != "meta_ads" or config.META_AD_LIBRARY_TOKEN)
+    k for k in SOURCES
+    if k not in NON_DEFAULT_SOURCES and (k != "meta_ads" or config.META_AD_LIBRARY_TOKEN)
 )
-# 慢速/强限流渠道：gads 始终慢速限流；meta_ads 仅在未配 Token 走无头浏览器抓取时才属于慢渠道。
-SLOW_SOURCES = frozenset({"meta_ads", "gads"})
+# 慢速/强限流保护渠道：独立单线程顺序执行，且单次运行内首次报错自动熔断跳过该渠道剩余关键词。
+SLOW_SOURCES = frozenset({"meta_ads", "gads", "digitaling"})
 META_SCRAPE_MAX_QUERIES = 2
+DIGITALING_MAX_QUERIES = 3
 
 
 def is_slow_source(pf: str) -> bool:
-    """判断渠道当前是否处于慢速/强限流模式（配了 Token 的 meta_ads 走 Graph API，不进慢渠道单线程池）。"""
-    return pf == "gads" or (pf == "meta_ads" and not config.META_AD_LIBRARY_TOKEN)
+    """判断渠道当前是否处于慢速/强限流保护模式（配了 Token 的 meta_ads 走 Graph API，不进慢渠道单线程池）。"""
+    return pf in ("gads", "digitaling") or (pf == "meta_ads" and not config.META_AD_LIBRARY_TOKEN)
 _META_DIM_PRIORITY = {k: i for i, k in enumerate(
     ("brand", "product", "competitor", "category", "line2", "line3", "type", "emotion", "structure", "benchmark", "award")
 )}
@@ -116,8 +120,47 @@ def allocate(eligible: dict[str, list], total: int) -> dict[str, int]:
     return alloc
 
 
+def _cap_source_tasks(tasks: list[tuple[str, str, str]], source_key: str,
+                      max_queries: int, key_fn) -> list[tuple[str, str, str]]:
+    other = [t for t in tasks if t[1] != source_key]
+    cand = sorted(
+        (t for t in tasks if t[1] == source_key),
+        key=lambda t: _META_DIM_PRIORITY.get(t[0], 99),
+    )
+    picked, seen_k = [], set()
+    for t in cand:
+        qk = key_fn(t[2])
+        if not qk or qk in seen_k:
+            continue
+        seen_k.add(qk)
+        picked.append(t)
+        if len(picked) >= max_queries:
+            break
+    return other + picked
+
+
+def _plan_digitaling_tasks(tasks: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """数英按维度优先级提取尚未检索过的新核心词，避免跨词/跨维度重复请求同一关键词并严控总请求数。"""
+    other = [t for t in tasks if t[1] != "digitaling"]
+    cand = sorted(
+        (t for t in tasks if t[1] == "digitaling"),
+        key=lambda t: _META_DIM_PRIORITY.get(t[0], 99),
+    )
+    picked: list[tuple[str, str, str]] = []
+    seen_tokens: set[str] = set()
+    for dim_k, pf, q in cand:
+        new_toks = [tok for tok in searchers._digitaling_tokens(q) if tok.lower() not in seen_tokens]
+        if not new_toks:
+            continue
+        seen_tokens.update(tok.lower() for tok in new_toks)
+        picked.append((dim_k, pf, " ".join(new_toks)))
+        if len(picked) >= DIGITALING_MAX_QUERIES:
+            break
+    return other + picked
+
+
 def _plan_tasks(dimensions: list[dict], platforms: list[str]) -> list[tuple[str, str, str]]:
-    """生成 (dim_key, source_key, query) 检索任务；无 Token 的 meta_ads 抓取模式限词并按维度优先级去重。"""
+    """生成 (dim_key, source_key, query) 检索任务；对数英及无 Token 的 meta_ads 抓取模式按维度优先级限词去重。"""
     raw_tasks = [
         (d["key"], pf, q)
         for d in dimensions
@@ -126,23 +169,14 @@ def _plan_tasks(dimensions: list[dict], platforms: list[str]) -> list[tuple[str,
         for q in d.get(f"queries_{lang}", [])
         if q
     ]
-    if "meta_ads" not in platforms or config.META_AD_LIBRARY_TOKEN:
-        return raw_tasks
-    other = [t for t in raw_tasks if t[1] != "meta_ads"]
-    meta_all = sorted(
-        (t for t in raw_tasks if t[1] == "meta_ads"),
-        key=lambda t: _META_DIM_PRIORITY.get(t[0], 99),
-    )
-    meta_picked, seen_q = [], set()
-    for t in meta_all:
-        qk = t[2].strip().lower()
-        if qk in seen_q:
-            continue
-        seen_q.add(qk)
-        meta_picked.append(t)
-        if len(meta_picked) >= META_SCRAPE_MAX_QUERIES:
-            break
-    return other + meta_picked
+    if "digitaling" in platforms:
+        raw_tasks = _plan_digitaling_tasks(raw_tasks)
+    if "meta_ads" in platforms and not config.META_AD_LIBRARY_TOKEN:
+        raw_tasks = _cap_source_tasks(
+            raw_tasks, "meta_ads", META_SCRAPE_MAX_QUERIES,
+            lambda q: q.strip().lower(),
+        )
+    return raw_tasks
 
 
 def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCES,

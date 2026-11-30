@@ -138,7 +138,7 @@
   function relayBtn(show) { q('[data-act="relay"]').style.display = show ? "" : "none"; }
 
   function playVideo(src, modeName) {
-    stage(`<video src="${esc(safe(src))}" controls autoplay playsinline></video>`);
+    stage(`<video src="${esc(safe(src))}" referrerpolicy="no-referrer" controls autoplay playsinline></video>`);
     if (sess) {
       sess.mode = modeName || "video";
       sess.hasVideo = true;
