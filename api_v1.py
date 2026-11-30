@@ -165,7 +165,7 @@ class ResolvedVideo(BaseModel):
 
 class Task(BaseModel):
     task_id: str
-    type: Literal["search", "download", "relay", "video-analysis", "wxv", "discover"]
+    type: Literal["search", "download", "relay", "video-analysis", "wxv", "discover", "ads"]
     status: Literal["queued", "running", "succeeded", "failed"]
     title: str
     queue_position: int = Field(description="排队中时，前面还有几个同类任务")
@@ -304,7 +304,9 @@ def task_out(t: dict, base: str) -> dict:
     result_url = None
     if t["run_id"] and t["status"] == "done":
         path = f"/api/v1/runs/{t['run_id']}"
-        if t["kind"] == "discover" or t["meta"].get("discover_id"):
+        if t["meta"].get("ads_id"):
+            path = f"/api/v1/ads/searches/{t['meta']['ads_id']}"
+        elif t["kind"] == "discover" or t["meta"].get("discover_id"):
             path = f"/api/v1/discover/{t['meta'].get('discover_id') or t['run_id']}"
         elif t["kind"] == "video-analysis":
             path += f"/video-analyses/{t['meta']['analysis_id']}"
@@ -1542,13 +1544,238 @@ def download_discover(discover_id: str, p: DiscoverDownloadCreate, request: Requ
     return {"task_id": tid, "status": "queued", "status_url": _abs(base, f"/api/v1/tasks/{tid}")}
 
 
+# ---------------- 海外广告情报 /ads ----------------
+from refsearch import adlib, adlib_vendors  # noqa: E402
+
+AdSource = Literal["tiktok_cc", "meta", "foreplay", "sc_meta", "sc_tiktok"]
+
+
+class AdSearchCreate(BaseModel):
+    sources: list[AdSource] = Field(default_factory=lambda: ["tiktok_cc", "meta"],
+                                    description="tiktok_cc=TikTok Creative Center Top Ads；meta=Meta 广告资料库；"
+                                                "其余为商业情报库，配了 key 才可用（GET /ads/sources）")
+    keyword: str | None = Field(None, max_length=100, description=(
+        "关键词。Meta 按关键词搜；TikTok CC 未登录不能搜，只在榜单文案/落地页里过滤"))
+    advertiser_id: str | None = Field(None, max_length=40, description="Meta 主页 id：只看这个广告主的在投广告")
+    countries: list[str] = Field(default_factory=lambda: ["US"], min_length=1, max_length=10,
+                                 description="国家代码，如 US / GB / JP / BR；TikTok 可选值见 /ads/tiktok/filters")
+    industry: str | None = Field(None, description="TikTok 行业：id 或英文名（如 Games、Beauty & Personal Care）")
+    objective: int | None = Field(None, description="TikTok 投放目标 id（见 /ads/tiktok/filters）")
+    ad_language: str | None = Field(None, description="TikTok 广告语言，如 en / es / ja")
+    period: Literal[7, 30, 180] | None = Field(None, description="TikTok 榜单周期（接口只有 7/30/180 天）；"
+                                                                 "不传时按 window_days 自动选 7 或 30")
+    tiktok_order: Literal["for_you", "like", "ctr", "impression", "play_2s_rate", "play_6s_rate", "cvr"] = Field(
+        "for_you", description="TikTok 榜单的排序口径")
+    window_days: int | None = Field(None, ge=1, le=180, description=(
+        "飙升窗口（如 7 / 14）：标记首投在窗口内的新素材，并和 window_days 天前的榜单快照比新上榜/名次上升；"
+        "传了默认按 velocity 排"))
+    rising_only: bool = Field(False, description="只要窗口内的新素材 / 新上榜 / 名次上升的")
+    active_only: bool = Field(True, description="Meta：只要在投的")
+    meta_order: Literal["impressions", "recent"] = Field(
+        "impressions", description="Meta 公开页的排序：impressions=曝光从高到低（页面默认）；recent=最新")
+    min_active_days: int | None = Field(None, ge=1, description="投放天数下限（筛长跑爆款）")
+    max_active_days: int | None = Field(None, ge=1, description="投放天数上限（筛新素材）")
+    sort: Literal["heat", "velocity", "active_days", "recent", "likes", "versions", "rank"] | None = Field(
+        None, description="heat=来源内相对热度；velocity=TikTok 点赞/天、其他来源 heat/投放天数；"
+                          "active_days=投放天数；recent=首投时间；rank=TikTok 榜单名次")
+    limit: int = Field(50, ge=1, le=adlib.MAX_LIMIT, description="最终返回条数")
+    per_source: int | None = Field(None, ge=1, le=adlib.MAX_LIMIT, description="每个来源×国家最多取几条，默认同 limit")
+    detail_top: int = Field(10, ge=0, le=50, description="TikTok 前 N 条再取详情：补落地页、投放国家、评论/分享、1080p")
+    archive_top: int | None = Field(None, ge=1, le=50, description="顺手把前 N 条原片归档到本机（直链会过期）")
+    callback_url: str | None = None
+
+
+class AdArchive(BaseModel):
+    ok: bool
+    file_url: str | None = Field(None, description="归档后的 mp4 限时签名链接（7 天）")
+    size_mb: float | None = None
+    error: str | None = None
+
+
+class AdItem(BaseModel):
+    source: str = Field(description="tiktok_cc / meta / 商业情报库 key")
+    platform: str
+    ad_id: str
+    url: str = Field(description="广告详情页（CC 详情 / Meta 资料库）")
+    title: str = ""
+    body: str | None = Field(None, description="Meta：完整文案")
+    advertiser: str = ""
+    advertiser_id: str | None = None
+    landing_page: str = ""
+    cta: str = ""
+    countries: list[str] = []
+    industry: str = ""
+    objective: str = ""
+    placements: list[str] = []
+    first_seen: str = Field("", description="首投/发布日期 YYYY-MM-DD")
+    first_seen_basis: str = Field("", description="delivery_start=平台给的开始投放日；"
+                                                  "id_timestamp=由 TikTok 素材 id 推算的创建时间")
+    last_seen: str = ""
+    is_active: bool | None = None
+    active_days: int | None = Field(None, description="活跃投放天数")
+    active_days_basis: str = Field("", description="delivery=开始到结束（Meta）；since_first_seen=创建至今（TikTok，上限值）")
+    metrics: dict = Field(default_factory=dict, description=(
+        "TikTok：likes/comments/shares/ctr/cost_level(0低1中2高)/rank/period_days；"
+        "Meta：versions(素材版本数)/page_likes/spend/impressions/reach（非欧盟商业广告为 null）"))
+    heat: float | None = Field(None, description="同一来源结果内的相对热度 0~100，不是平台官方数字")
+    velocity: float | None = Field(None, description="TikTok：点赞/天；其他来源：heat/投放天数")
+    rising: dict | None = Field(None, description="传了 window_days 才有：new_creative / new_on_chart / rank_change / likes_growth / vs_date")
+    video_url: str = Field("", description="平台原视频直链（mp4，会过期，见 video_expires）")
+    video_quality: str = ""
+    video_expires: int | None = Field(None, description="直链过期时间（Unix 秒）")
+    cover: str = ""
+    duration: float | None = None
+    width: int | None = None
+    height: int | None = None
+    keywords: list | None = None
+    archive: AdArchive | None = Field(None, description="归档到本机的原片（不过期的 7 天签名链接，可重复取）")
+
+
+class AdSearchResult(BaseModel):
+    ads_id: str
+    created: str
+    count: int
+    spec: dict
+    items: list[AdItem]
+    errors: list[dict] = Field(default_factory=list, description="失败或 0 条的来源")
+    rising: dict | None = None
+
+
+class AdArchiveCreate(BaseModel):
+    top: int | None = Field(None, ge=1, le=50, description="归档排序后的前 N 条")
+    ad_ids: list[str] | None = Field(None, max_length=50, description="按 ad_id 归档指定条目")
+
+
+def _own_ads(ads_id: str, who: str) -> dict:
+    try:
+        rec = adlib.load(ads_id)
+    except (FileNotFoundError, ValueError):
+        raise ApiError(404, "not_found", "广告检索结果不存在")
+    if rec.get("client") != who:
+        raise ApiError(404, "not_found", "广告检索结果不存在")
+    return rec
+
+
+def _merge_archives(rec: dict, res: list[dict]) -> None:
+    have = {(a["source"], a["ad_id"]): a for a in rec.get("archives") or []}
+    have.update({(a["source"], a["ad_id"]): a for a in res})
+    rec["archives"] = list(have.values())
+
+
+def _ads_job(spec: dict) -> str:
+    def work(progress):
+        rec = adlib.search(spec, progress)
+        if spec.get("archive_top"):
+            progress(f"归档前 {spec['archive_top']} 条原片…")
+            _merge_archives(rec, adlib.archive(rec["items"][:spec["archive_top"]], progress))
+            adlib.save(rec)
+        return {"run_id": rec["ads_id"]}
+
+    what = spec.get("keyword") or spec.get("advertiser_id") or spec.get("industry") or "榜单"
+    return tasks.submit("ads", f"广告情报 {what} · {','.join(spec['countries'])}", work,
+                        {"client": spec["who"], "ads_id": spec["ads_id"]},
+                        on_finish=_notifier(spec.get("callback_url"), spec["base"]),
+                        retry={**spec, "handler": "api_ads"})
+
+
+def _ads_archive_job(spec: dict) -> str:
+    def work(progress):
+        rec = adlib.load(spec["ads_id"])
+        idx = {i["ad_id"]: i for i in rec["items"]}
+        res = adlib.archive([idx[a] for a in spec["ad_ids"] if a in idx], progress)
+        rec = adlib.load(spec["ads_id"])  # 归档期间可能有别的写入，重读后合并
+        _merge_archives(rec, res)
+        adlib.save(rec)
+        return {"run_id": rec["ads_id"]}
+
+    return tasks.submit("ads", f"归档 {len(spec['ad_ids'])} 条广告原片", work,
+                        {"client": spec["who"], "ads_id": spec["ads_id"]},
+                        on_finish=_notifier(spec.get("callback_url"), spec["base"]),
+                        retry={**spec, "handler": "api_ads_archive"})
+
+
+tasks.register_retry("api_ads", _ads_job)
+tasks.register_retry("api_ads_archive", _ads_archive_job)
+
+
+@router.get("/ads/sources", tags=["广告情报"], summary="广告情报来源及是否可用")
+def ads_sources():
+    return adlib.sources_status()
+
+
+@router.get("/ads/tiktok/filters", tags=["广告情报"], summary="TikTok Creative Center 的国家/行业/目标/语言/周期可选值")
+def ads_tiktok_filters():
+    try:
+        return adlib.tk_filters()
+    except adlib.AdlibError as e:
+        raise ApiError(502, "upstream_error", str(e))
+
+
+@router.post("/ads/searches", response_model=TaskCreated, status_code=202, tags=["广告情报"],
+             summary="检索海外在投广告：TikTok Top Ads + Meta 广告库 + 商业情报库（异步）")
+def create_ads_search(p: AdSearchCreate, request: Request, who: str = Depends(client)):
+    """返回统一字段：首投时间、活跃投放天数、互动/热度、视频直链。一个来源 × 国家约 15~40 秒。
+    直链会过期（TikTok 约 6 小时），下游要逐秒拆解的请传 archive_top 或之后调 /archives。"""
+    vendors = [s for s in p.sources if s in adlib_vendors.VENDORS]
+    unknown = [s for s in p.sources if s not in ("tiktok_cc", "meta") and s not in adlib_vendors.VENDORS]
+    if unknown:
+        raise ApiError(400, "invalid_request", f"来源还没接入：{', '.join(unknown)}（GET /ads/sources）")
+    off = [v for v in vendors if not next(x for x in adlib_vendors.status() if x["key"] == v)["enabled"]]
+    if off:
+        raise ApiError(400, "source_not_configured", f"商业情报库未配置 key：{', '.join(off)}")
+    if p.sources == ["meta"] and not p.keyword and not p.advertiser_id:
+        raise ApiError(400, "invalid_request", "Meta 广告库需要 keyword 或 advertiser_id")
+    _check_callback(p.callback_url)
+    base = _base(request)
+    spec = {**p.model_dump(), "countries": [c.strip().upper() for c in p.countries if c.strip()],
+            "who": who, "base": base, "ads_id": adlib.new_id()}
+    tid = _ads_job(spec)
+    return {"task_id": tid, "status": "queued", "status_url": _abs(base, f"/api/v1/tasks/{tid}")}
+
+
+@router.get("/ads/searches/{ads_id}", response_model=AdSearchResult, tags=["广告情报"], summary="广告检索结果")
+def get_ads_search(ads_id: str, request: Request, who: str = Depends(client)):
+    rec = _own_ads(ads_id, who)
+    base = _base(request)
+    arch = {(a["source"], a["ad_id"]): a for a in rec.get("archives") or []}
+    items = []
+    for i in rec["items"]:
+        a = arch.get((i["source"], i["ad_id"]))
+        archive = None
+        if a:
+            archive = {"ok": a["ok"], "size_mb": a.get("size_mb"), "error": a.get("error"),
+                       "file_url": _abs(base, security.signed_path(a["file"])) if a["ok"] else None}
+        items.append({**i, "archive": archive})
+    return {**{k: rec.get(k) for k in ("ads_id", "created", "count", "spec", "errors", "rising")}, "items": items}
+
+
+@router.post("/ads/searches/{ads_id}/archives", response_model=TaskCreated, status_code=202, tags=["广告情报"],
+             summary="把检索结果里的原片归档到本机（mp4）")
+def archive_ads(ads_id: str, p: AdArchiveCreate, request: Request, who: str = Depends(client)):
+    rec = _own_ads(ads_id, who)
+    if p.ad_ids:
+        have = {i["ad_id"] for i in rec["items"]}
+        ids = [a for a in p.ad_ids if a in have]
+    elif p.top:
+        ids = [i["ad_id"] for i in rec["items"][:p.top]]
+    else:
+        raise ApiError(400, "invalid_request", "ad_ids 与 top 至少传一个")
+    if not ids:
+        raise ApiError(400, "invalid_request", "没有匹配到结果中的广告")
+    base = _base(request)
+    tid = _ads_archive_job({"ads_id": ads_id, "ad_ids": ids, "who": who, "base": base, "callback_url": None})
+    return {"task_id": tid, "status": "queued", "status_url": _abs(base, f"/api/v1/tasks/{tid}")}
+
+
 api = FastAPI(
     title="参考视频检索 API", version="1.0.0",
     description=("上传产品图 → AI 拆解关键词 → 16 个渠道检索参考广告片 → AI 打分并写出参考点 → 可选下载。\n\n"
                  "鉴权：请求头 `X-API-Key: <key>`。所有耗时操作都是异步任务，返回 `task_id` 后轮询 "
                  "`GET /tasks/{task_id}` 或通过 `callback_url` 接收回调。\n\n"
                  "全域搜索：`POST /pages/search` 同步搜索 24 个站点（抖音、小红书、B站、知乎、微博、X、Reddit、YouTube 等）"
-                 "或不限站点全网搜索，`GET /pages/sites` 查看站点清单。完整接入说明见 [接入文档](/developer)。"),
+                 "或不限站点全网搜索，`GET /pages/sites` 查看站点清单。\n\n"
+                 "广告情报：`POST /ads/searches` 检索海外在投广告（TikTok Creative Center Top Ads、Meta 广告资料库、"
+                 "商业情报库），返回首投时间、投放天数、热度与视频直链，可归档原片。完整接入说明见 [接入文档](/developer)。"),
     docs_url="/docs", redoc_url="/redoc", openapi_url="/openapi.json")
 api.include_router(router)
 api.include_router(pub)
