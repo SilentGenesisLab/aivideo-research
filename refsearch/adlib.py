@@ -467,7 +467,29 @@ def meta_ads(query: str = "", country: str = "US", active_only: bool = True, pag
         it["metrics"]["page_rank"] = i  # 在 Meta 页面排序（默认曝光从高到低）里的名次
     if video_only:
         items = [i for i in items if i["video_url"]]
-    return items[:limit]
+    return _dedupe_video(items)[:limit]
+
+
+def _video_key(it: dict) -> str:
+    """同一个视频素材：广告主 + 直链路径（去掉签名参数）。"""
+    return f"{it.get('advertiser_id') or it.get('advertiser')}|{(it.get('video_url') or '').split('?')[0]}"
+
+
+def _dedupe_video(items: list[dict]) -> list[dict]:
+    """同一广告主用同一个视频投多条广告时只留排在最前的一条，条数记进 metrics.same_video_ads（加量信号）。"""
+    out, first = [], {}
+    for it in items:
+        k = _video_key(it) if it.get("video_url") else None
+        if k and k in first:
+            head = first[k]
+            head["metrics"]["same_video_ads"] = head["metrics"].get("same_video_ads", 1) + 1
+            head["active_days"] = max(head.get("active_days") or 0, it.get("active_days") or 0) or None
+            continue
+        if k:
+            first[k] = it
+            it["metrics"]["same_video_ads"] = 1
+        out.append(it)
+    return out
 
 
 # ====================== 合并、热度、飙升 ======================

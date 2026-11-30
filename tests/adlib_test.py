@@ -70,6 +70,11 @@ def main():
     url = adlib._meta_url("pet food", "us", True, "", "video", "impressions")
     check("曝光排序参数", "sort_data[mode]=total_impressions" in url and "country=US" in url, url)
 
+    d1, d2, d3 = (adlib._meta_norm(meta_rec(x, "c" + x, 1, 10, 5), "US") for x in "abc")
+    d3["video_url"] = "https://video.xx.fbcdn.net/other.mp4?oe=1"
+    dd = adlib._dedupe_video([d1, d2, d3])
+    check("同视频多条广告去重并计数", len(dd) == 2 and dd[0]["metrics"]["same_video_ads"] == 2, [x["ad_id"] for x in dd])
+
     print("【热度 / 飙升】")
     items = [adlib._meta_norm(r, "US") for r in recs]
     for i, x in enumerate(items, 1):

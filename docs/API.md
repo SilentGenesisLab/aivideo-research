@@ -1215,7 +1215,7 @@ curl -X POST https://videodata.sligenai.cn/api/v1/ads/searches \
 | `countries` / `industry` / `objective` / `placements` | 投放国家、行业、投放目标、版位 |
 | `first_seen` + `first_seen_basis` | 首投日期。`delivery_start`=平台给的开始投放日（Meta）；`id_timestamp`=由 TikTok 素材 id 高 32 位推算的创建时间 |
 | `active_days` + `active_days_basis` | 活跃投放天数。`delivery`=开始到结束（Meta，在投的结束日为当天）；`since_first_seen`=创建至今（TikTok，是上限值） |
-| `metrics` | TikTok：`likes / comments / shares / ctr / cost_level`（0 低 1 中 2 高）/ `rank` / `period_days`；Meta：`versions`（同组素材版本数，加量信号）/ `page_likes` / `page_rank`（页面曝光排序名次）/ `spend` / `impressions` / `reach`（非欧盟商业广告为 null） |
+| `metrics` | TikTok：`likes / comments / shares / ctr / cost_level`（0 低 1 中 2 高）/ `rank` / `period_days`；Meta：`versions`（同组素材版本数，加量信号）/ `same_video_ads`（同一广告主用同一视频投的广告条数，已合并成一条）/ `page_likes` / `page_rank`（页面曝光排序名次）/ `spend` / `impressions` / `reach`（非欧盟商业广告为 null） |
 | `heat` | 同一来源结果内的**相对热度** 0~100，不是平台官方数字。TikTok=点赞、CTR、消耗档位的百分位均值；Meta=曝光排序名次、投放天数、版本数、主页粉丝的百分位均值 |
 | `velocity` | TikTok：点赞/天；其他来源：heat/投放天数 |
 | `rising` | 传了 `window_days` 才有：`new_creative`（首投在窗口内）、`new_on_chart` / `rank_change` / `likes_growth` / `vs_date`（要有 window 天前的榜单快照，见下） |
