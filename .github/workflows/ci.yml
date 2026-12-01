@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # 与生产 121 的 venv 一致
+          cache: pip
+      - name: 安装依赖
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: 单元测试（不联网）
+        run: python -m unittest discover -s tests -p "test_*.py"
+      - name: 广告情报离线测试
+        run: python tests/adlib_test.py
+      - name: 自测（离线部分）
+        run: python tests/selftest.py
