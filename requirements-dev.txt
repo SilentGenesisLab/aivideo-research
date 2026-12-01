@@ -1,0 +1,2 @@
+# 只用于跑测试（starlette.testclient 需要），生产环境不装
+httpx2>=2.17
