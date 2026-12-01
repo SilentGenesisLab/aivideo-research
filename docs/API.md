@@ -8,6 +8,16 @@
 
 ---
 
+## 0. 版本变更（2026-12-01，对接入方有影响的部分）
+
+| 变化 | 之前 | 现在 | 接入方要做什么 |
+|---|---|---|---|
+| 不传 `sources` 时的默认渠道 | 除 Google 广告透明度外全部 | 另外不再默认启用：数英、Stash/Motionographer、腾讯视频、爱奇艺、iSpot、Ads of the World、Adweek、CulturePub（后 6 个在 2026-11 实测长期 0 条）；新增新片场为默认 | 需要这些渠道请在 `sources` 里显式传键名，键名全部保留 |
+| `GET /reference-platforms/items` 出错 | 200 `[]` | 上游失败 `502 upstream_error`；浏览器繁忙 `503 busy`；`name=花瓣` `404` | 按状态码处理，503 可重试 |
+| `POST /resolve`、`GET /resolve/stream` 浏览器繁忙 | 400 `resolve_failed` | `503 busy` | 503 可重试；400 仍表示链接本身解析失败 |
+| `GET /play` 对 YouTube / TikTok | 报「不允许访问内网或保留地址」（服务器 DNS 被污染误判） | 正常返回 iframe / relay | 无 |
+| 签名链接 `/files/...` | — | 密钥迁移，已发出的链接继续有效 | 无 |
+
 ## 1. 它能做什么
 
 输入一张产品图（可加一段简报），**或者直接输入品牌名 / 产品名**（文字检索，见 5.2 的 `query`），返回：
@@ -502,14 +512,13 @@ curl -X POST https://<服务地址>/api/v1/searches/upload -H "X-API-Key: $API_K
 ```json
 [
   {"platform": "数英", "url": "https://www.digitaling.com/projects/189594.html", "title": "元气森林：冒泡吧，出嗝青年！",
-   "thumbnail": "https://...", "duration": null, "media": "video"},
-  {"platform": "花瓣", "url": "https://huaban.com/pins/6762848414", "title": "蓝色夏季冰爽海报",
-   "thumbnail": "https://...", "duration": null, "media": "image"}
+   "thumbnail": "https://...", "duration": null, "media": "video"}
 ]
 ```
 
 `direct=false` 的平台（巨量创意、小红书等）需要登录，只能打开 `search_url`。
-上游平台限流（如 Google 广告透明度 429 冷却）、非 2xx 响应或无头浏览器抓取失败/槽位繁忙时，本接口返回 `502 upstream_error` 并附带具体原因，不再静默返回空数组。
+上游平台限流（如 Google 广告透明度 429 冷却）、非 2xx 响应或无头浏览器抓取失败时，本接口返回 `502 upstream_error` 并附带具体原因，不再静默返回空数组；
+无头浏览器槽位繁忙返回 `503 busy`，稍后重试即可。花瓣开放接口已关闭，`name=花瓣` 返回 `404 not_found`。
 
 ---
 

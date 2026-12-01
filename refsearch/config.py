@@ -75,9 +75,10 @@ class BrowserBusyError(TimeoutError):
     """全进程无头浏览器并发槽位繁忙（等待超时），区别于渠道本身故障。"""
 
 
-# 一台小内存机器（961MB）开一个无头 Chromium 约占 300~500MB；
-# 抖音解析（resolve）、TikTok 关键词发现（discover）与 Meta 广告库抓取（searchers）共用此槽位。
-BROWSER_MAX_CONCURRENCY = _env_int("BROWSER_MAX_CONCURRENCY", 1, lo=1, hi=4)
+# 一个无头 Chromium 约占 300~500MB。抖音解析（resolve）、TikTok 关键词发现（discover）、
+# Meta 广告库抓取（searchers）与广告情报（adlib）共用此槽位。生产机 121 是 7GB/4 核，默认给 2 个，
+# 避免一个一两分钟的发现/抓取任务把同步的抖音解析饿死；小内存机器可设 BROWSER_MAX_CONCURRENCY=1。
+BROWSER_MAX_CONCURRENCY = _env_int("BROWSER_MAX_CONCURRENCY", 2, lo=1, hi=4)
 BROWSER_SEM = threading.BoundedSemaphore(BROWSER_MAX_CONCURRENCY)
 
 
@@ -266,8 +267,10 @@ GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash").strip()
 GEMINI_PRICE_IN_PER_1M = _env_float("GEMINI_PRICE_IN_PER_1M", 0.75, lo=0.0, hi=100.0)
 GEMINI_PRICE_OUT_PER_1M = _env_float("GEMINI_PRICE_OUT_PER_1M", 3.75, lo=0.0, hi=200.0)
 
-_RAW_INSIGHT_MODE = (os.environ.get("VIDEO_INSIGHT_MODE") or "shadow").strip().lower()
-VIDEO_INSIGHT_MODE = _RAW_INSIGHT_MODE if _RAW_INSIGHT_MODE in ("off", "shadow", "assist") else "shadow"
+# 默认 off：shadow 会在每次网页检索后自动调用付费模型。显式设 VIDEO_INSIGHT_MODE=shadow/assist 并配好 key 才启用。
+_RAW_INSIGHT_MODE = (os.environ.get("VIDEO_INSIGHT_MODE") or "off").strip().lower()
+VIDEO_INSIGHT_MODE = _RAW_INSIGHT_MODE if _RAW_INSIGHT_MODE in ("off", "shadow", "assist") else "off"
+VIDEO_INSIGHT_MAX_OUTPUT_TOKENS = _env_int("VIDEO_INSIGHT_MAX_OUTPUT_TOKENS", 4096, lo=512, hi=32768)
 VIDEO_INSIGHT_TRIAL_TOKEN = os.environ.get("VIDEO_INSIGHT_TRIAL_TOKEN", "")
 VIDEO_INSIGHT_API_V1 = os.environ.get("VIDEO_INSIGHT_API_V1", "").strip() == "1"
 VIDEO_INSIGHT_WORKERS = _env_int("VIDEO_INSIGHT_WORKERS", 2, lo=1, hi=8)

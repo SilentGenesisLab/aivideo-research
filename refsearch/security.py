@@ -158,8 +158,10 @@ _WELL_KNOWN_SUFFIXES = tuple("." + d for d in (
 _WELL_KNOWN_HOSTS = {s[1:] for s in _WELL_KNOWN_SUFFIXES}
 
 
-def check_public_url(url: str) -> None:
-    """只允许 http(s) 且全部解析结果均为公网 IP，防止借服务器探测内网或云元数据（SSRF）。"""
+def check_public_url(url: str, via_proxy: bool = False) -> None:
+    """只允许 http(s) 且全部解析结果均为公网 IP，防止借服务器探测内网或云元数据（SSRF）。
+    via_proxy=True：请求经出口代理发出、在代理端解析域名（socks5h / http 代理），本机 DNS 结果无意义
+    （国内机房对被墙域名返回污染地址），只做协议 / 字面量 IP / 本机域名检查。"""
     u = urlparse((url or "").strip())
     if u.scheme not in ("http", "https") or not u.hostname:
         raise UnsafeURL("只支持 http/https 公网地址")
@@ -175,6 +177,8 @@ def check_public_url(url: str) -> None:
     if host in _LOCAL_HOSTS or host.endswith(_LOCAL_SUFFIXES):
         raise UnsafeURL("不允许访问内网或本机域名")
     if host in _WELL_KNOWN_HOSTS or host.endswith(_WELL_KNOWN_SUFFIXES):
+        return
+    if via_proxy and not _is_ip_literal(host):
         return
     try:
         ipaddress.ip_address(host)
@@ -194,6 +198,14 @@ def check_public_url(url: str) -> None:
     for info in infos:
         if not is_public_ip(info[4][0]):
             raise UnsafeURL("不允许访问内网或保留地址")
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
 
 
 def _verify_connected_peer(resp: requests.Response) -> None:
@@ -222,7 +234,7 @@ def safe_get(url: str, *, headers: dict | None = None, timeout: float = 15.0,
     cur = (url or "").strip()
     hdrs = {"User-Agent": "aivideo-research/1.0", **(headers or {})}
     for _ in range(max_redirects + 1):
-        check_public_url(cur)
+        check_public_url(cur, via_proxy=bool(proxies))
         r = requests.get(cur, headers=hdrs, timeout=timeout, stream=True,
                          allow_redirects=False, proxies=proxies)
         try:

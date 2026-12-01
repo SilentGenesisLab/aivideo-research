@@ -294,8 +294,8 @@ class TestPhase3AProChannels(unittest.TestCase):
         ]
         for f in cases:
             self.assertTrue(filters.has_hard_duration(f), f)
-            for sample in pro_unknown_samples:
-                self.assertEqual(filters.pre_filter(sample, f, f["max_duration"] or 300), "duration")
+            for sample in pro_unknown_samples:  # 时长未知不再整批丢弃，交给 cap_unknown_duration 封顶
+                self.assertIsNone(filters.pre_filter(sample, f, f["max_duration"] or 300))
             for ad_item in ad_lib_samples:
                 self.assertIsNone(filters.pre_filter(ad_item, f, f["max_duration"] or 300))
             self.assertIsNone(filters.pre_filter({"title": "潮汕32s", "duration": 32, "source": "xinpianchang"}, f, f["max_duration"] or 300))
@@ -342,8 +342,13 @@ class TestPhase3AProChannels(unittest.TestCase):
             "https://vimeo.com/99999999",
             "https://cdn.fbsbx.com/saturnbird_ad.mp4",
             "https://adstransparency.google.com/cr1",
+            "https://www.digitaling.com/projects/88.html",
+            "https://www.youtube.com/watch?v=AbCdEfGhIjK",
         })
-        self.assertEqual(res["stats"]["filtered"].get("duration"), 3)
+        self.assertEqual(res["stats"]["filtered"].get("duration"), 1)  # 只剩确实超长的 131 秒那条
+        for u in ("https://www.digitaling.com/projects/88.html", "https://www.youtube.com/watch?v=AbCdEfGhIjK"):
+            self.assertEqual(by_url[u]["score"], 7)
+            self.assertIn("时长未知，需看片确认", by_url[u]["reference"])
         # 已核实合法时长的条目保留 9 分；未知时长的投放库条目严格封顶 7 分且强制标注时长未知待确认
         self.assertEqual(by_url["https://www.xinpianchang.com/a100001"]["score"], 9)
         self.assertEqual(by_url["https://vimeo.com/99999999"]["score"], 9)
