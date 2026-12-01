@@ -188,7 +188,8 @@ def has_hard_duration(f: dict) -> bool:
         return True
     lo = int(f.get("min_duration") or 0)
     hi = int(f.get("max_duration") or 0)
-    return lo not in (0, 5) or hi not in (0, 300)
+    # 上限只有收紧到默认 300 秒以内才算硬约束；调大上限（如 600）是放宽，不应触发封顶/拦截
+    return lo not in (0, 5) or 0 < hi < 300
 
 
 def apply_brief_duration(f: dict, brief: str, max_duration: int = 300, default_max: int = 300) -> dict:

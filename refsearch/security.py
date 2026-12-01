@@ -5,6 +5,7 @@ import ipaddress
 import os
 import secrets
 import socket
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
@@ -43,13 +44,10 @@ def _secret_file() -> Path:
 
 
 def _secret() -> bytes:
-    # 清理曾被旧版 /runs StaticFiles 暴露过的遗留密钥文件，强制废止旧签名
+    # 旧版密钥在 runs/.signing_secret：只有登录网页的人能经 /runs 读到（未登录 401），而这些人本来就能看全部文件，
+    # 强制轮换会让已发给接入方的 7 天 /files 链接、/resolve/stream 链接和网页会话全部失效且回滚也救不回。
+    # 所以迁移到 _secrets/ 下（/runs、/files 均拒绝访问）继续使用，不删内容。确需轮换：删掉 _secrets/signing_secret_v2 再重启。
     legacy = config.RUNS_DIR / ".signing_secret"
-    if legacy.is_file():
-        try:
-            legacy.unlink()
-        except OSError:
-            pass
     if s := os.environ.get("SIGNING_SECRET", "").strip():
         return s.encode()
     sf = _secret_file()
@@ -59,13 +57,33 @@ def _secret() -> bytes:
             sf.parent.chmod(0o700)
         except OSError:
             pass
-        tmp = sf.with_suffix(".tmp")
-        tmp.write_text(secrets.token_hex(32), encoding="utf-8")
+        value = ""
+        if legacy.is_file():
+            try:
+                value = legacy.read_text(encoding="utf-8").strip()
+            except OSError:
+                value = ""
+        # 每个线程用自己的临时文件，再用 link 原子地「不存在才创建」：并发首次生成时只有一份密钥生效
+        tmp = sf.with_name(f"{sf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(value if len(value) >= 32 else secrets.token_hex(32), encoding="utf-8")
         try:
             tmp.chmod(0o600)
         except OSError:
             pass
-        tmp.replace(sf)
+        try:
+            os.link(tmp, sf)
+        except FileExistsError:
+            pass
+        except OSError:  # 不支持硬链接的文件系统
+            if not sf.exists():
+                tmp.replace(sf)
+        finally:
+            tmp.unlink(missing_ok=True)
+    if legacy.is_file() and sf.is_file():  # 已迁移：旧位置的文件删掉，避免再被静态目录暴露
+        try:
+            legacy.unlink()
+        except OSError:
+            pass
     return sf.read_text(encoding="utf-8").strip().encode()
 
 
@@ -131,6 +149,15 @@ def is_public_ip(ip_str: str) -> bool:
     return True
 
 
+# 知名海外平台：域名不受攻击者控制，跳过本机 DNS 判定。国内机房的 DNS 对被墙域名返回污染地址
+# （实测 121 上 youtube/tiktok/vimeo 解析出 2001::1，会被判成保留地址），而真实请求走出口代理、在代理端解析。
+_WELL_KNOWN_SUFFIXES = tuple("." + d for d in (
+    "youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com",
+    "tiktokv.com", "vimeo.com", "vimeocdn.com", "facebook.com", "fbcdn.net", "instagram.com", "cdninstagram.com",
+    "dailymotion.com", "dmcdn.net"))
+_WELL_KNOWN_HOSTS = {s[1:] for s in _WELL_KNOWN_SUFFIXES}
+
+
 def check_public_url(url: str) -> None:
     """只允许 http(s) 且全部解析结果均为公网 IP，防止借服务器探测内网或云元数据（SSRF）。"""
     u = urlparse((url or "").strip())
@@ -147,6 +174,8 @@ def check_public_url(url: str) -> None:
     host = u.hostname.lower().rstrip(".")
     if host in _LOCAL_HOSTS or host.endswith(_LOCAL_SUFFIXES):
         raise UnsafeURL("不允许访问内网或本机域名")
+    if host in _WELL_KNOWN_HOSTS or host.endswith(_WELL_KNOWN_SUFFIXES):
+        return
     try:
         ipaddress.ip_address(host)
         is_literal_ip = True

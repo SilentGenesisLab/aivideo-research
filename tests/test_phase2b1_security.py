@@ -106,7 +106,7 @@ class TestRunsIsolationAndSecretProtection(unittest.TestCase):
 
     def test_signing_secret_rotated_and_internal_files_strictly_blocked(self):
         """验证：
-        1. 旧版遗留的 runs/.signing_secret 自动销毁轮换，利用旧泄露密钥伪造的 /files 签名一律 403；
+        1. 旧版遗留的 runs/.signing_secret 迁移到 _secrets/signing_secret_v2 继续生效，旧位置清理；
         2. /runs 与 /files 均严禁读取 _secrets、.signing_secret、_stats.sqlite3、_tasks、_uploads、_downloads.json 等内部文件；
         3. 网页自有运行的 report.md / product.jpg / videos/*.mp4（含 Range 分片）与 _cache/*.mp4 正常访问，但 result.json 与 video_work 拒绝直接暴露。"""
         web_dir = _make_run_dir(self.runs, "20261128-110001")
@@ -126,11 +126,13 @@ class TestRunsIsolationAndSecretProtection(unittest.TestCase):
         rel = "20261128-110001/report.md"
         forged_sig = hmac.new(leaked_secret.encode(), f"{rel}:{exp}".encode(), hashlib.sha256).hexdigest()[:32]
 
-        # 使用旧泄露密钥伪造的链接必须 403，且旧文件已被清理、新密钥生成于 _secrets/signing_secret_v2
-        r_forged = self.client.get(f"/files/{rel}?exp={exp}&sig={forged_sig}")
-        self.assertEqual(r_forged.status_code, 403)
-        self.assertFalse(legacy_file.exists(), "遗留泄露的 runs/.signing_secret 应被自动清理")
-        self.assertTrue((self.runs / "_secrets" / "signing_secret_v2").is_file())
+        # 旧密钥迁移到 _secrets/signing_secret_v2（已发出的链接继续有效），旧位置文件被清理
+        r_old = self.client.get(f"/files/{rel}?exp={exp}&sig={forged_sig}")
+        self.assertEqual(r_old.status_code, 200, "迁移后旧密钥签的链接应继续有效")
+        self.assertFalse(legacy_file.exists(), "遗留的 runs/.signing_secret 应迁移后清理")
+        v2 = self.runs / "_secrets" / "signing_secret_v2"
+        self.assertTrue(v2.is_file())
+        self.assertEqual(v2.read_text(encoding="utf-8").strip(), leaked_secret)
 
         # /runs 攻击面遍历拦截
         for bad_path in (

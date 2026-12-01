@@ -1345,6 +1345,9 @@ def _pro_cache_get(ns: str, key: str, ttl: int):
 
 
 def _pro_cache_put(ns: str, key: str, value) -> None:
+    # 空列表多半是风控空壳页 / 详情全超时，不缓存，否则一次临时失败会让这个词 6~24 小时都是 0 条
+    if isinstance(value, list) and not value:
+        return
     try:
         cdir = _pro_cache_dir()
         cdir.mkdir(parents=True, exist_ok=True)
