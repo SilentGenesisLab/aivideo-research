@@ -79,9 +79,16 @@ def _video(platform, vid, url, title, channel="", duration=None, views=None,
 # ---------------- YouTube ----------------
 # Data API 配额按单位计费：search.list = 100，videos.list = 1（每次最多 50 个 id）。
 # 默认 10000 单位/天 ≈ 100 次搜索，所以结果要缓存，且当天用完就回退 yt-dlp。
+_ORIG_YT_RUNS = config.RUNS_DIR
 _YT_QUOTA_FILE = config.RUNS_DIR / "_yt_quota.json"
 _YT_CACHE_DIR = config.RUNS_DIR / "_yt_cache"
 _yt_lock = threading.Lock()
+
+
+def _yt_quota_file():
+    if _YT_QUOTA_FILE != _ORIG_YT_RUNS / "_yt_quota.json":
+        return _YT_QUOTA_FILE
+    return config.RUNS_DIR / "_yt_quota.json"
 
 
 def _yt_cache_key(query: str, limit: int, region: str = "", order: str = "") -> str:
@@ -125,17 +132,22 @@ def _yt_cache_put(query: str, limit: int, videos: list[dict],
 
 def _yt_take_quota(cost: int) -> bool:
     day = time.strftime("%Y-%m-%d")
+    qf = _yt_quota_file()
     with _yt_lock:
         try:
-            q = json.loads(_YT_QUOTA_FILE.read_text(encoding="utf-8"))
+            q = json.loads(qf.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             q = {}
         used = q.get(day, 0)
         if used + cost > config.YOUTUBE_DAILY_QUOTA:
             return False
-        tmp = _YT_QUOTA_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({day: used + cost}), encoding="utf-8")
-        tmp.replace(_YT_QUOTA_FILE)
+        try:
+            qf.parent.mkdir(parents=True, exist_ok=True)
+            tmp = qf.with_suffix(".tmp")
+            tmp.write_text(json.dumps({day: used + cost}), encoding="utf-8")
+            tmp.replace(qf)
+        except OSError:
+            pass
         return True
 
 
@@ -1306,6 +1318,8 @@ _PRO_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 _PRO_TTL_FAST = 6 * 3600
 _PRO_TTL_CURATED = 24 * 3600
+_PRO_TTL_NEGATIVE = 3600  # 确定性 4xx 负缓存有效期设为 1 小时：消除串行重试，同时避免短期权限变更或区域拦截锁死整天
+_VIMEO_NEG_STATUSES = frozenset({401, 403, 404, 410})
 _XPC_LOCK = threading.Lock()
 _xpc_last_ts = 0.0
 _DIG_LOCK = threading.Lock()
@@ -1328,7 +1342,7 @@ def _pro_cache_dir():
     return config.RUNS_DIR / "_pro_cache"
 
 
-def _pro_cache_get(ns: str, key: str, ttl: int):
+def _pro_cache_get(ns: str, key: str, ttl: int, neg_ttl: int | None = None):
     if _cache_bypassed():
         return None
     fp = _pro_cache_dir() / f"{ns}_{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
@@ -1336,9 +1350,12 @@ def _pro_cache_get(ns: str, key: str, ttl: int):
         d = json.loads(fp.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if time.time() - d.get("t", 0) > ttl or "v" not in d:
+    if "v" not in d:
         return None
     val = d["v"]
+    eff_ttl = neg_ttl if (neg_ttl is not None and val == {}) else ttl
+    if time.time() - d.get("t", 0) > eff_ttl:
+        return None
     if isinstance(val, list):
         return [dict(x) if isinstance(x, dict) else x for x in val]
     if isinstance(val, dict):
@@ -1623,7 +1640,7 @@ def search_digitaling(query: str, limit: int = 8) -> list[dict]:
 
 
 def _vimeo_oembed(vimeo_id: str) -> dict | None:
-    cached = _pro_cache_get("voe", vimeo_id, ttl=_PRO_TTL_CURATED)
+    cached = _pro_cache_get("voe", vimeo_id, ttl=_PRO_TTL_CURATED, neg_ttl=_PRO_TTL_NEGATIVE)
     if cached is not None:
         return cached or None
     try:
@@ -1644,8 +1661,84 @@ def _vimeo_oembed(vimeo_id: str) -> dict | None:
         }
         _pro_cache_put("voe", vimeo_id, info)
         return info
+    except requests.HTTPError as e:
+        if getattr(e.response, "status_code", None) in _VIMEO_NEG_STATUSES:
+            _pro_cache_put("voe", vimeo_id, {})
+        return None
     except Exception:
         return None
+
+
+def _pro_yt_id(v: dict) -> str | None:
+    m = re.fullmatch(r"https://www\.youtube\.com/watch\?v=([\w-]{11})", canonical(v.get("url") or ""))
+    return m.group(1) if m else None
+
+
+def _enrich_pro_youtube_durations(videos: list[dict]) -> list[dict]:
+    """当配置 YOUTUBE_API_KEY 时，用 videos.list（最多 50 个 ID 仅耗 1 单位配额）批量补齐 Stash / AOTW 内嵌 YouTube 时长。
+    严格遵循生产出口代理约定（_proxies('youtube')）、配额账本（_yt_take_quota(1)）及本地 24h 正缓存 / 1h 负缓存。"""
+    targets: list[tuple[dict, str]] = []
+    for v in videos:
+        if v.get("duration") is None and (yid := _pro_yt_id(v)):
+            targets.append((v, yid))
+    if not targets:
+        return videos
+
+    resolved: dict[str, dict] = {}
+    missing_ids: list[str] = []
+    seen_missing: set[str] = set()
+    for _, yid in targets:
+        cached = _pro_cache_get("yt_dur", yid, ttl=_PRO_TTL_CURATED, neg_ttl=_PRO_TTL_NEGATIVE)
+        if cached is not None:
+            if cached:
+                resolved[yid] = cached
+            continue
+        if yid not in seen_missing:
+            seen_missing.add(yid)
+            missing_ids.append(yid)
+
+    if missing_ids and config.YOUTUBE_API_KEY:
+        for i in range(0, len(missing_ids), 50):
+            chunk = missing_ids[i:i + 50]
+            if not _yt_take_quota(1):
+                break
+            try:
+                r = requests.get(
+                    "https://www.googleapis.com/youtube/v3/videos",
+                    timeout=10,
+                    proxies=_proxies("youtube"),
+                    params={
+                        "key": config.YOUTUBE_API_KEY,
+                        "part": "contentDetails,statistics",
+                        "id": ",".join(chunk),
+                    },
+                )
+                if r.status_code != 200:
+                    continue
+                j = r.json()
+                if "error" in j:
+                    continue
+            except Exception:
+                continue
+            by_id = {it["id"]: it for it in (j.get("items") or []) if it.get("id")}
+            for yid in chunk:
+                it = by_id.get(yid)
+                dur = _iso_dur((it.get("contentDetails") or {}).get("duration")) if it else None
+                vc = (it.get("statistics") or {}).get("viewCount") if it else None
+                views = int(vc) if (vc is not None and str(vc).isdigit()) else None
+                if dur and dur > 0:
+                    info = {"duration": dur, "views": views}
+                    _pro_cache_put("yt_dur", yid, info)
+                    resolved[yid] = info
+                else:
+                    _pro_cache_put("yt_dur", yid, {})
+
+    for v, yid in targets:
+        if info := resolved.get(yid):
+            v["duration"] = info["duration"]
+            if v.get("views") is None and info.get("views") is not None:
+                v["views"] = info["views"]
+    return videos
 
 
 def parse_wp_curated_posts(posts: list[dict], site_label: str, enrich_vimeo: bool = True) -> list[dict]:
@@ -1756,7 +1849,8 @@ def search_stash_motion(query: str, limit: int = 8) -> list[dict]:
         out, last_err = run_once(words[0])
     if not out and last_err is not None:
         raise last_err
-    _pro_cache_put("stash_motion", kw, out[:16])
+    out = _enrich_pro_youtube_durations(out[:16])
+    _pro_cache_put("stash_motion", kw, out)
     _CALL_META.backend = "wp_oembed"
     return [dict(x) for x in out[:limit]]
 
@@ -1837,6 +1931,7 @@ def search_adsoftheworld(query: str, limit: int = 6) -> list[dict]:
             if item and item["url"] not in seen:
                 seen.add(item["url"])
                 out.append(item)
+    out = _enrich_pro_youtube_durations(out)
     _pro_cache_put("aotw2", kw, out)
     _CALL_META.backend = "aotw_direct"
     return [dict(x) for x in out[:limit]]
