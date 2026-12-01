@@ -113,6 +113,25 @@
         </div>
       </div>
     </div>
+    <div class="card">
+      <div style="display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-bottom:10px">
+        <h3 style="margin:0;flex:1">异步多模态视频理解与创意指纹遥测</h3>
+        <span class="note" id="vimodebadge"></span>
+      </div>
+      <div class="kpis" id="vikpis" style="margin-bottom:12px"></div>
+      <div class="grid2">
+        <div class="card" style="background:var(--bg)">
+          <h3>按输入形态耗时与成本分布</h3>
+          <div class="tbl" id="vimodtable"></div>
+          <div class="note" style="margin-top:8px">说明：仅统计实际发生的真实遥测，不假设固定缓存命中率；实测缓存复用率 = <code>cache_hits / (cache_hits + api_ok)</code>，同时披露含受限跳过在内的全量缓存占比。</div>
+        </div>
+        <div class="card" style="background:var(--bg)">
+          <h3>按来源获取覆盖率与跳过/失败原因</h3>
+          <div class="tbl" id="vipftable"></div>
+          <div class="note" style="margin-top:8px" id="vifailnote"></div>
+        </div>
+      </div>
+    </div>
     <div class="card"><h3>各渠道健康度明细</h3><div class="tbl" id="srchealth"></div></div>
     <div class="grid2" id="diagwrap">
       <div class="card"><h3>最近标记的错配 / 低质候选</h3><div class="tbl" id="negtable"></div></div>
@@ -165,7 +184,7 @@
     <div class="card">
       <div class="filters">
         <select id="tclient"><option value="">全部调用方</option></select>
-        <select id="tkind"><option value="">全部类型</option><option value="search">检索</option><option value="download">下载</option></select>
+        <select id="tkind"><option value="">全部类型</option><option value="search">检索</option><option value="download">下载</option><option value="video-insight">视频核验</option></select>
         <select id="tstatus"><option value="">全部状态</option><option value="queued">排队中</option>
           <option value="running">进行中</option><option value="done">已完成</option><option value="error">失败</option></select>
         <span class="note" id="tauto"></span>
@@ -206,7 +225,7 @@ const get = async url => { const r = await fetch(url, {cache: "no-store"}); if (
 const fmtDur = s => s == null ? "-" : s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, "0")}s`;
 const fmtViews = n => n == null ? "-" : n >= 1e8 ? (n / 1e8).toFixed(1) + "亿" : n >= 1e4 ? (n / 1e4).toFixed(1) + "万" : n;
 const ST = {queued: "排队中", running: "进行中", done: "已完成", error: "失败"};
-const KIND = {search: "检索", download: "下载"};
+const KIND = {search: "检索", download: "下载", "video-insight": "视频核验", relay: "中转播放"};
 
 function kpis(el, items) {
   el.innerHTML = items.map(([l, v, s]) => `<div class="kpi"><div class="l">${esc(l)}</div><div class="v">${esc(v ?? "-")}</div><div class="s">${esc(s || "")}</div></div>`).join("");
@@ -295,6 +314,31 @@ function renderHealth(h) {
     (h.recent_errors || []).map(e => `<tr><td style="white-space:nowrap">${esc(e.time.slice(5, 16))}</td>
       <td>${esc(e.mode)}：${esc((e.query || "").slice(0, 28))}</td>
       <td class="num">${fmtMs(e.total_ms)}</td><td><span class="m" style="color:var(--bad)">${esc((e.error || "").slice(0, 80))}</span></td></tr>`));
+
+  const vi = h.video_insight || {};
+  const viLat = vi.latency || {};
+  const modeLabel = {shadow: "影子运行（默认不改UI/排序）", assist: "受控辅助展示（不改排序）", off: "已关闭"}[vi.mode] || vi.mode || "-";
+  $("#vimodebadge").textContent = `模式：${modeLabel} · 单次预算上限 $${(vi.run_budget_usd ?? 0.12).toFixed(2)} · 存活指纹缓存 ${vi.cached_fingerprints_alive || 0} 条`;
+  kpis($("#vikpis"), [
+    ["实测缓存复用率", fmtPct(vi.empirical_cache_hit_rate), `命中 ${vi.cache_hits || 0} / 可解析 ${(vi.cache_hits || 0) + (vi.api_ok || 0)}（全量占比 ${fmtPct(vi.overall_cache_share)}）`],
+    ["视频获取覆盖率", fmtPct(vi.acquisition_coverage_rate), `已核验画面 ${vi.verified_candidates || 0} / 未熔断 ${(vi.total_events || 0) - (vi.budget_skips || 0)} 条`],
+    ["累计 / 单次均耗成本", `$${(vi.total_cost_usd || 0).toFixed(4)}`, `分析 ${vi.runs_analyzed || 0} 轮 · 轮均 $${(vi.avg_run_cost_usd || 0).toFixed(4)} · 今日 $${(vi.today_cost_usd || 0).toFixed(4)}`],
+    ["单条 API 平均 / P90 耗时", fmtMs(viLat.avg_total_ms), `拉流预处理 ${fmtMs(viLat.avg_fetch_ms)} · 推理 ${fmtMs(viLat.avg_infer_ms)} · P90 ${fmtMs(viLat.p90_total_ms)}`],
+    ["跳过与异常统计", `跳过 ${(vi.unverified_skips || 0) + (vi.budget_skips || 0)} · 失败 ${vi.errors || 0}`, `平台受限跳过 ${vi.unverified_skips || 0} · 预算熔断 ${vi.budget_skips || 0}`],
+  ]);
+  table($("#vimodtable"),
+    [["输入形态"], ["事件数", "num"], ["API调用", "num"], ["缓存命中", "num"], ["拉流/推理均值", "num"], ["费用($)", "num"]],
+    (vi.by_modality || []).map(m => `<tr><td><code>${esc(m.modality)}</code></td><td class="num">${m.count}</td>
+      <td class="num">${m.api_calls}</td><td class="num">${m.cache_hits}</td>
+      <td class="num">${m.api_calls ? `${fmtMs(m.avg_fetch_ms)} / ${fmtMs(m.avg_infer_ms)}` : "-"}</td>
+      <td class="num">$${(m.cost_usd || 0).toFixed(4)}</td></tr>`));
+  table($("#vipftable"),
+    [["来源平台"], ["评估条数", "num"], ["已核验画面", "num"], ["缓存命中", "num"], ["跳过/失败", "num"], ["覆盖率", "num"]],
+    (vi.by_platform || []).map(p => `<tr><td><b>${esc(p.platform)}</b></td><td class="num">${p.total}</td>
+      <td class="num">${p.verified}</td><td class="num">${p.cache_hits}</td>
+      <td class="num">${p.skipped} / ${p.errors}</td><td class="num">${fmtPct(p.coverage_rate)}</td></tr>`));
+  const failPairs = (vi.by_fail_reason || []).map(([k, n]) => `${k} (${n})`).join("、");
+  $("#vifailnote").textContent = failPairs ? `跳过与失败原因明细：${failPairs}` : "暂无跳过或调用失败记录。";
 }
 function renderOverview(o) {
   const k = o.kpi;

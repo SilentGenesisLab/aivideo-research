@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import uuid
@@ -21,7 +22,7 @@ from pydantic import BaseModel
 from starlette.middleware.gzip import GZipMiddleware
 
 import api_v1
-from refsearch import auth, config, downloader, filters, images, pipeline, platforms, player, security, stats, tasks
+from refsearch import auth, config, downloader, filters, images, insight, pipeline, platforms, player, security, stats, tasks
 from refsearch.searchers import SOURCES
 
 app = FastAPI(title="参考视频检索", docs_url=None, redoc_url=None, openapi_url=None)  # 对外文档见 /api/v1/docs
@@ -297,6 +298,11 @@ def admin_source_health(days: int = 7):
     return stats.video_search_health(min(max(days, 1), 90))
 
 
+@app.get("/api/admin/video-insights")
+def admin_video_insights(days: int = 7):
+    return stats.video_insight_telemetry(min(max(days, 1), 90))
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True}
@@ -335,14 +341,103 @@ def runs():
     return pipeline.list_runs(web_only=True)
 
 
+def _strip_insights(res: dict) -> dict:
+    """在 off 熔断或未通过服务端受控试用授权的 shadow 请求中剥离多模态详情，防止报文旁路泄露。"""
+    res.pop("video_insights", None)
+    res.pop("insight_summary", None)
+    return res
+
+
+def _can_view_insights(request: Request) -> tuple[bool, bool]:
+    """判定当前请求是否获准读取/触发多模态辅助信息：返回 (是否已获服务端授权, shadow下是否已配置试用口令)。"""
+    mode = config.VIDEO_INSIGHT_MODE
+    if mode == "off":
+        return False, False
+    tok_ready = bool(auth.trial_token())
+    if mode == "assist":
+        return True, tok_ready
+    authorized = auth.has_trial_access(
+        request.cookies.get(auth.TRIAL_COOKIE),
+        request.headers.get("x-insight-trial-token"),
+    )
+    return authorized, tok_ready
+
+
+class TrialAuthReq(BaseModel):
+    token: str
+
+
+@app.post("/api/insight-trial", include_in_schema=False)
+def unlock_insight_trial(req: TrialAuthReq, request: Request):
+    if config.VIDEO_INSIGHT_MODE == "off":
+        raise HTTPException(503, "多模态视频理解当前处于 off 紧急关闭状态")
+    eff = auth.trial_token()
+    if not eff:
+        raise HTTPException(403, "服务端未配置有效的 VIDEO_INSIGHT_TRIAL_TOKEN，内部试用未开放")
+    ip = _client_ip(request)
+    if wait := auth.blocked(ip):
+        raise HTTPException(429, f"尝试次数过多，请 {wait // 60 + 1} 分钟后再试")
+    if not secrets.compare_digest(req.token.strip().encode(), eff.encode()):
+        auth.record_fail(ip)
+        raise HTTPException(403, "试用口令无效")
+    auth.clear_fails(ip)
+    cookie_val, ttl = auth.make_trial_cookie(eff)
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(auth.TRIAL_COOKIE, cookie_val, max_age=ttl, httponly=True,
+                    secure=_is_https(request), samesite="lax", path="/")
+    return resp
+
+
+@app.delete("/api/insight-trial", include_in_schema=False)
+def revoke_insight_trial():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.TRIAL_COOKIE, path="/")
+    return resp
+
+
 @app.get("/api/runs/{run_id}")
-def run_detail(run_id: str):
+def run_detail(run_id: str, request: Request):
     try:
         res = pipeline.load_web(run_id)
+        authorized, trial_avail = _can_view_insights(request)
+        if not authorized:
+            _strip_insights(res)
         res["user_feedback"] = stats.get_run_feedback(run_id, res)
+        res["insight_mode"] = config.VIDEO_INSIGHT_MODE
+        res["insight_ui_enabled"] = authorized
+        res["insight_trial_available"] = config.VIDEO_INSIGHT_MODE == "shadow" and trial_avail
         return res
     except (FileNotFoundError, ValueError):
         raise HTTPException(404, "找不到该次检索")
+
+
+class InsightRunReq(BaseModel):
+    max_items: int | None = None
+    budget_usd: float | None = None
+
+
+@app.post("/api/runs/{run_id}/insights")
+def trigger_run_insights(run_id: str, request: Request, req: InsightRunReq | None = None):
+    if config.VIDEO_INSIGHT_MODE == "off":
+        raise HTTPException(503, "多模态视频理解已通过 VIDEO_INSIGHT_MODE=off 紧急关闭")
+    authorized, _ = _can_view_insights(request)
+    if not authorized:
+        raise HTTPException(403, "未获得多模态内部试用授权，请先验证服务端试用口令")
+    try:
+        res = pipeline.load_web(run_id)
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(404, "找不到该次检索")
+    if not config.GEMINI_API_KEY:
+        raise HTTPException(503, "未配置 GEMINI_API_KEY，无法启动多模态视频理解")
+    max_it = (min(max(req.max_items, 1), config.VIDEO_INSIGHT_MAX_PER_RUN)
+              if (req and req.max_items is not None) else config.VIDEO_INSIGHT_MAX_PER_RUN)
+    bud = (max(0.0, min(req.budget_usd, config.VIDEO_INSIGHT_RUN_BUDGET_USD))
+           if (req and req.budget_usd is not None) else config.VIDEO_INSIGHT_RUN_BUDGET_USD)
+    title = (res.get("analysis", {}).get("product", {}).get("name") or res.get("query") or run_id)[:28]
+    jid = insight.enqueue_run_insights(run_id, title=title, max_items=max_it, budget_usd=bud)
+    if not jid:
+        raise HTTPException(409, "该次检索的视频理解任务已在队列或执行中")
+    return {"job_id": jid}
 
 
 class RerunReq(BaseModel):
@@ -368,6 +463,7 @@ def _search_job(spec: dict) -> str:
                                   progress=progress, query=query, query_type=qtype, **spec["opts"])
         if image and spec.get("cleanup"):  # 上传的临时图只在成功后删；失败时留着，供“重试”使用
             image.unlink(missing_ok=True)
+        insight.enqueue_run_insights(res["run_id"], title=spec["title"])
         return res
 
     return tasks.submit("search", spec["title"], work, dict(spec["meta"]), retry={**spec, "handler": "web_search"})
@@ -581,7 +677,7 @@ def task_list():
 
 @app.get("/api/jobs/{jid}")
 @app.get("/api/tasks/{jid}")
-def job(jid: str):
+def job(jid: str, request: Request):
     t = tasks.get(jid)
     if not _is_web_task(t):
         raise HTTPException(404, "任务不存在")
@@ -591,7 +687,10 @@ def job(jid: str):
         out["partial"] = pipeline.load_partial(t["run_id"], web_only=True)
     if t["status"] == "done" and t["kind"] != "relay" and t["run_id"]:
         try:
-            out["result"] = pipeline.load_web(t["run_id"])
+            res = pipeline.load_web(t["run_id"])
+            if not _can_view_insights(request)[0]:
+                _strip_insights(res)
+            out["result"] = res
         except (FileNotFoundError, ValueError):
             out["result"] = None
     return out

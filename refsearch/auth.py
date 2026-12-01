@@ -12,12 +12,16 @@ import secrets
 import threading
 import time
 
-from . import security
+from . import config, security
 
 COOKIE = "vd_session"
+TRIAL_COOKIE = "vd_insight_trial"
 SESSION_TTL = 12 * 3600            # 不勾选“记住我”：12 小时
 REMEMBER_TTL = 30 * 86400          # 勾选“记住我”：30 天
-_PLACEHOLDER_PASSWORDS = frozenset({"", "请设置强密码", "changeme", "your_password", "replace_me"})
+TRIAL_TTL = 7 * 86400              # 内部受控试用授权 Cookie 有效期：7 天
+_PLACEHOLDER_PASSWORDS = frozenset({
+    "", "请设置强密码", "请设置试用口令", "changeme", "your_password", "your_token", "trial_token", "replace_me",
+})
 _fails: dict[str, list[float]] = {}
 _lock = threading.Lock()
 
@@ -100,3 +104,40 @@ def record_fail(ip: str):
 def clear_fails(ip: str):
     with _lock:
         _fails.pop(ip, None)
+
+
+def trial_token(tok: str | None = None) -> str:
+    """读取当前有效的内部多模态试用口令（拒绝空白与模板占位符；未配置时默认拒绝解锁）。"""
+    raw = config.VIDEO_INSIGHT_TRIAL_TOKEN if tok is None else tok
+    return normalize_password(raw)
+
+
+def _trial_key(eff: str) -> bytes:
+    return hashlib.sha256(security._secret() + b"|insight_trial|" + eff.encode()).digest()
+
+
+def make_trial_cookie(tok: str | None = None) -> tuple[str, int]:
+    eff = trial_token(tok)
+    if not eff:
+        raise ValueError("未配置有效的 VIDEO_INSIGHT_TRIAL_TOKEN")
+    exp = int(time.time()) + TRIAL_TTL
+    body = f"insight_trial|{exp}"
+    sig = hmac.new(_trial_key(eff), body.encode(), hashlib.sha256).hexdigest()[:40]
+    return base64.urlsafe_b64encode(f"{body}|{sig}".encode()).decode(), TRIAL_TTL
+
+
+def has_trial_access(cookie_val: str | None, header_val: str | None = None, tok: str | None = None) -> bool:
+    """校验请求是否持有有效的服务端多模态试用授权（支持 X-Insight-Trial-Token 请求头或签名 Cookie）。"""
+    eff = trial_token(tok)
+    if not eff:
+        return False
+    if header_val and secrets.compare_digest(header_val.strip().encode(), eff.encode()):
+        return True
+    if not cookie_val:
+        return False
+    try:
+        scope, exp, sig = base64.urlsafe_b64decode(cookie_val.encode()).decode().rsplit("|", 2)
+    except Exception:
+        return False
+    want = hmac.new(_trial_key(eff), f"{scope}|{exp}".encode(), hashlib.sha256).hexdigest()[:40]
+    return hmac.compare_digest(want, sig) and scope == "insight_trial" and int(exp) >= time.time()
