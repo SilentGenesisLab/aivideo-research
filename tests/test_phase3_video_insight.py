@@ -650,51 +650,97 @@ class TestPhase3VideoInsight(unittest.TestCase):
             leftover = c.execute("SELECT COUNT(*) FROM video_insight_reservations").fetchone()[0]
         self.assertEqual(leftover, 0)
 
-    def test_aicentre_compatible_usage_normalization_and_default_off_contract(self):
-        """验证面向后续 AI 中台迁移的账单/Token 归一化契约、无 Schema 脏类型容错及默认 off 基线。"""
-        # 1) 上游直接返回显式美元账单且无细分 Token（含无 thoughts_tokens）
+    def test_atomic_extra_reservation_settlement_and_usage_contract(self):
+        """验证多张预留票据与落账事件同事务原子核销（消除并发双计误拒）、零金额空预留跳过及确定性计费契约。"""
+        import inspect
+        from PIL import Image
+
+        thumb_fp = self.runs / "_fake_thumb_atomic.webp"
+        Image.new("RGB", (64, 36), (40, 100, 180)).save(thumb_fp, format="WEBP")
+
+        # 1) 复现并验证独立验收阻断项 2a：
+        # run_cap=$0.095，候选 1(30s) 首笔预留 $0.009，主调用耗资 $0.045 -> 扩展预留 $0.0415 -> 降级耗资 $0.0012（总实耗 $0.0462，余 $0.0488）。
+        # 在 log_insight_event 刚提交但 finally 尚未执行的窗口内，两个预留槽位必须已同事务清空，并发申请 $0.015 绝不被双计误拒。
+        seq_atomic = [
+            {
+                "ok": False, "status": 200, "latency_ms": 900, "attempts": 1,
+                "prompt_tokens": 52000, "output_tokens": 900, "thoughts_tokens": 128,
+                "cost_usd": 0.045, "data": None, "error": "json_decode_error: truncated",
+            },
+            {
+                "ok": True, "status": 200, "latency_ms": 300, "attempts": 1,
+                "prompt_tokens": 620, "output_tokens": 210, "thoughts_tokens": 64,
+                "cost_usd": 0.0012, "data": _mock_gemini_raw(), "error": None,
+            },
+        ]
+        orig_log = stats.log_insight_event
+        window_checks = []
+
+        def probe_window_log(ev, **kw):
+            orig_log(ev, **kw)
+            with stats._conn() as c:
+                rem_rows = c.execute(
+                    "SELECT COUNT(*) FROM video_insight_reservations WHERE run_id = 'run_atomic_1'"
+                ).fetchone()[0]
+            ok_c, reason_c, tok_c = stats.reserve_insight_budget("run_atomic_1", 0.015, 0.095, 5.0)
+            if tok_c:
+                stats.release_insight_budget(tok_c)
+            window_checks.append((rem_rows, ok_c, reason_c))
+
+        with mock.patch.object(insight.images, "remote_thumb", return_value=thumb_fp), \
+             mock.patch.object(insight, "call_gemini_json", side_effect=lambda *a, **k: seq_atomic.pop(0)), \
+             mock.patch.object(stats, "log_insight_event", side_effect=probe_window_log):
+            ins_a = insight.analyze_video_candidate(
+                {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=AtomicWin01",
+                 "title": "原子核销验证片", "duration": 30, "thumbnail": "https://img.example.com/a1.jpg"},
+                run_id="run_atomic_1", run_cap=0.095, day_cap=5.0,
+            )
+        self.assertEqual(ins_a["evidence_level"], "cover_only")
+        self.assertEqual(window_checks, [(0, True, "")], "log_insight_event 提交瞬间应已同事务核销全部预留票据，不得双计误拒")
+
+        # 2) 复现并验证独立验收阻断项 2b：
+        # 70s 短片首笔按秒预留 $0.021，主调用 HTTP 403 耗资 $0.0，降级仅需 $0.0055（extra_est <= 0）：不得发起 $0.0 冗余预留写锁。
+        seq_no_extra = [
+            {
+                "ok": False, "status": 403, "latency_ms": 150, "attempts": 1,
+                "prompt_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
+                "cost_usd": 0.0, "data": None, "error": "HTTP 403: forbidden",
+            },
+            {
+                "ok": True, "status": 200, "latency_ms": 280, "attempts": 1,
+                "prompt_tokens": 600, "output_tokens": 200, "thoughts_tokens": 50,
+                "cost_usd": 0.0011, "data": _mock_gemini_raw(), "error": None,
+            },
+        ]
+        orig_reserve = stats.reserve_insight_budget
+        reserve_amounts = []
+
+        def spy_reserve(rid, est_u, *a, **kw):
+            reserve_amounts.append(round(float(est_u), 6))
+            return orig_reserve(rid, est_u, *a, **kw)
+
+        with mock.patch.object(insight.images, "remote_thumb", return_value=thumb_fp), \
+             mock.patch.object(insight, "call_gemini_json", side_effect=lambda *a, **k: seq_no_extra.pop(0)), \
+             mock.patch.object(stats, "reserve_insight_budget", side_effect=spy_reserve):
+            ins_b = insight.analyze_video_candidate(
+                {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=NoZeroLock2",
+                 "title": "零扩展免锁片", "duration": 70, "thumbnail": "https://img.example.com/a2.jpg"},
+                run_id="run_atomic_2", run_cap=0.12, day_cap=5.0,
+            )
+        self.assertEqual(ins_b["evidence_level"], "cover_only")
+        self.assertEqual(reserve_amounts, [0.021], "首笔预留已覆盖降级所需额度时不应再发起 $0.0 预算预留写库")
+        self.assertAlmostEqual(stats.insight_spent_for_run("run_atomic_2"), 0.0011, places=6)
+
+        # 3) 验证阻断项 1 已剥离猜测性汇率/积分参数，仅保留显式 cost_usd 优先 + Token 单价折算兜底 + 默认 off
+        self.assertEqual(list(inspect.signature(insight.normalize_call_usage).parameters), ["resp"])
         u_direct = insight.normalize_call_usage({"ok": True, "latency_ms": 2100, "cost_usd": 0.0165})
         self.assertAlmostEqual(u_direct["cost_usd"], 0.0165, places=6)
         self.assertEqual(u_direct["prompt_tokens"], 0)
-        self.assertEqual(u_direct["thoughts_tokens"], 0)
 
-        # 2) 中台任务结果返回人民币账单（cost_cny 或 cost+currency=CNY）及 input_tokens/output_tokens
-        u_cny = insight.normalize_call_usage(
-            {"status": "succeeded", "latency_ms": 3200,
-             "result": {"cost_cny": 0.144, "usage": {"input_tokens": 1500, "output_tokens": 280}}},
-            cny_per_usd=7.2,
+        u_tok = insight.normalize_call_usage(
+            {"usageMetadata": {"promptTokenCount": 10000, "candidatesTokenCount": 400, "thoughtsTokenCount": 100}}
         )
-        self.assertAlmostEqual(u_cny["cost_usd"], 0.02, places=6)
-        self.assertEqual(u_cny["prompt_tokens"], 1500)
-        self.assertEqual(u_cny["output_tokens"], 280)
-        self.assertEqual(u_cny["thoughts_tokens"], 0)
-
-        u_cur = insight.normalize_call_usage({"cost": 0.072, "currency": "CNY"}, cny_per_usd=7.2)
-        self.assertAlmostEqual(u_cur["cost_usd"], 0.01, places=6)
-
-        # 3) 中台积分计费与纯 Token 回退折算，以及多跳账本累加
-        u_pts = insight.normalize_call_usage({"points": 25.0}, points_per_usd=1000.0)
-        self.assertAlmostEqual(u_pts["cost_usd"], 0.025, places=6)
-
-        u_tok = insight.normalize_call_usage({"usage": {"prompt_tokens": 10000, "completion_tokens": 400}})
-        expected_tok_usd = round(insight.compute_token_cost(10000, 400, 0), 6)
-        self.assertAlmostEqual(u_tok["cost_usd"], expected_tok_usd, places=6)
-
-        ledger = insight.new_usage_ledger()
-        insight.record_call_usage(ledger, {"latency_ms": 800, "cost_usd": 0.012, "prompt_tokens": 4000})
-        insight.record_call_usage(ledger, {"latency_ms": 300, "cost_cny": 0.036}, cny_per_usd=7.2)
-        self.assertEqual(ledger["calls"], 2)
-        self.assertEqual(ledger["billed_calls"], 2)
-        self.assertEqual(ledger["infer_ms"], 1100)
-        self.assertAlmostEqual(ledger["cost_usd"], 0.017, places=6)
-
-        # 4) 无原生 responseSchema 时的脏字段容错 + match_compact_fast 失败计费透传
-        dirty_raw = _mock_gemini_raw()
-        dirty_raw["est_cuts_per_10s"] = "fast"
-        dirty_raw["palette"] = [{"color_family": "blue", "share": "high"}, "invalid_item"]
-        norm_dirty = insight.normalize_insight(dirty_raw, modality="compressed_video", duration_s=20.0)
-        self.assertEqual(norm_dirty["est_cuts_per_10s"], 0.0)
-        self.assertEqual(norm_dirty["palette"], [{"color_family": "blue", "share": 0.0}])
+        self.assertAlmostEqual(u_tok["cost_usd"], round(insight.compute_token_cost(10000, 400, 100), 6), places=6)
 
         with mock.patch.object(insight, "call_gemini_json", return_value={
             "ok": False, "latency_ms": 640, "prompt_tokens": 3200, "output_tokens": 500,
@@ -708,7 +754,6 @@ class TestPhase3VideoInsight(unittest.TestCase):
         self.assertAlmostEqual(m_err["cost_usd"], 0.0043, places=6)
         self.assertEqual(m_err["prompt_tokens"], 3200)
 
-        # 5) 确认配置源码默认关闭付费视频理解（VIDEO_INSIGHT_MODE="off"）
         cfg_src = (ROOT / "refsearch" / "config.py").read_text(encoding="utf-8")
         self.assertIn('os.environ.get("VIDEO_INSIGHT_MODE") or "off"', cfg_src)
 

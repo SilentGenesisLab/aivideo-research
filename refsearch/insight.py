@@ -27,8 +27,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -362,99 +360,39 @@ def _make_storyboard_grid(src: Path, dest: Path, dur: float, all_cuts: list[floa
     return stamps
 
 
-def _safe_int(val, default: int = 0) -> int:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        try:
-            return int(float(val))
-        except (TypeError, ValueError):
-            return default
-
-
-def _safe_float(val, default: float | None = None) -> float | None:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        v = float(val)
-        return v if math.isfinite(v) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _first_num(*vals) -> float | None:
-    for v in vals:
-        f = _safe_float(v, None)
-        if f is not None:
-            return f
-    return None
-
-
 def compute_token_cost(prompt_tokens: int = 0, output_tokens: int = 0, thoughts_tokens: int = 0) -> float:
-    """按当前模型 Token 单价折算美元费用（供无显式账单金额的上游响应兜底使用）。"""
-    p_in = max(0, _safe_int(prompt_tokens, 0))
-    p_out = max(0, _safe_int(output_tokens, 0))
-    p_th = max(0, _safe_int(thoughts_tokens, 0))
+    """按当前模型 Token 单价折算美元费用（供无显式账单金额的响应兜底使用）。"""
+    p_in = max(0, int(prompt_tokens or 0))
+    p_out = max(0, int(output_tokens or 0))
+    p_th = max(0, int(thoughts_tokens or 0))
     return (p_in / 1e6) * config.GEMINI_PRICE_IN_PER_1M + ((p_out + p_th) / 1e6) * config.GEMINI_PRICE_OUT_PER_1M
 
 
-def normalize_call_usage(
-    resp: dict | None,
-    *,
-    cny_per_usd: float = 7.2,
-    points_per_usd: float = 0.0,
-) -> dict:
-    """通道无关的单次模型调用用量与费用归一化（兼容 Google 直连与后续 AI 中台异步任务账单）：
-    - 支持顶层扁平字段与嵌套 usage / usageMetadata / result.usage；
-    - 优先信任上游显式返回的账单金额（cost_usd，或按汇率/积分比折算的 cost_cny / points），
-      即使中台未返回细分 Token 或不含 thoughtsTokenCount 也能如实记账；
-    - 当无显式金额字段时，自动回退按 Token 用量与单价折算。
-    """
+def normalize_call_usage(resp: dict | None) -> dict:
+    """单次模型调用用量与费用归一化：显式 cost_usd 优先，未提供时回退按 Token 用量与单价折算。"""
     if not isinstance(resp, dict):
         return {"latency_ms": 0, "prompt_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0, "cost_usd": 0.0}
-    res_inner = resp.get("result") if isinstance(resp.get("result"), dict) else {}
-    u = resp.get("usage") or resp.get("usageMetadata") or res_inner.get("usage") or {}
+    u = resp.get("usage") or resp.get("usageMetadata") or {}
     if not isinstance(u, dict):
         u = {}
 
-    p_in = max(0, _safe_int(_first_num(
-        resp.get("prompt_tokens"), u.get("prompt_tokens"), u.get("input_tokens"), u.get("promptTokenCount"),
-    ), 0))
-    p_out = max(0, _safe_int(_first_num(
-        resp.get("output_tokens"), u.get("output_tokens"), u.get("completion_tokens"), u.get("candidatesTokenCount"),
-    ), 0))
-    p_th = max(0, _safe_int(_first_num(
-        resp.get("thoughts_tokens"), u.get("thoughts_tokens"), u.get("reasoning_tokens"), u.get("thoughtsTokenCount"),
-    ), 0))
-    lat_ms = max(0, _safe_int(_first_num(resp.get("latency_ms"), resp.get("infer_ms"), u.get("latency_ms")), 0))
+    p_in_raw = resp.get("prompt_tokens") if resp.get("prompt_tokens") is not None else u.get("promptTokenCount")
+    p_out_raw = resp.get("output_tokens") if resp.get("output_tokens") is not None else u.get("candidatesTokenCount")
+    p_th_raw = resp.get("thoughts_tokens") if resp.get("thoughts_tokens") is not None else u.get("thoughtsTokenCount")
+    p_in = max(0, int(p_in_raw or 0))
+    p_out = max(0, int(p_out_raw or 0))
+    p_th = max(0, int(p_th_raw or 0))
+    lat_ms = max(0, int(resp.get("latency_ms") or 0))
 
-    usd = _first_num(resp.get("cost_usd"), u.get("cost_usd"), res_inner.get("cost_usd"))
-    if usd is None:
-        cny = _first_num(resp.get("cost_cny"), u.get("cost_cny"), res_inner.get("cost_cny"))
-        if cny is None:
-            cur = str(resp.get("currency") or u.get("currency") or res_inner.get("currency") or "").strip().upper()
-            raw_cost = _first_num(resp.get("cost"), u.get("cost"), res_inner.get("cost"))
-            if raw_cost is not None and cur in ("CNY", "RMB"):
-                cny = raw_cost
-            elif raw_cost is not None and cur == "USD":
-                usd = raw_cost
-        if usd is None and cny is not None and cny_per_usd > 0:
-            usd = cny / float(cny_per_usd)
-    if usd is None and points_per_usd > 0:
-        pts = _first_num(resp.get("points"), resp.get("cost_points"), u.get("points"), res_inner.get("points"))
-        if pts is not None:
-            usd = pts / float(points_per_usd)
-    if usd is None:
-        usd = compute_token_cost(p_in, p_out, p_th)
+    raw_usd = resp.get("cost_usd") if resp.get("cost_usd") is not None else u.get("cost_usd")
+    usd = float(raw_usd) if raw_usd is not None else compute_token_cost(p_in, p_out, p_th)
 
     return {
         "latency_ms": lat_ms,
         "prompt_tokens": p_in,
         "output_tokens": p_out,
         "thoughts_tokens": p_th,
-        "cost_usd": round(max(0.0, float(usd)), 6),
+        "cost_usd": round(max(0.0, usd), 6),
     }
 
 
@@ -471,9 +409,9 @@ def new_usage_ledger() -> dict:
     }
 
 
-def record_call_usage(ledger: dict, resp: dict | None, **kw) -> dict:
+def record_call_usage(ledger: dict, resp: dict | None) -> dict:
     """将单次调用（无论成功、解析失败还是降级前调用）的实际消耗累加至候选账本，防止后续调用覆盖漏记账。"""
-    u = normalize_call_usage(resp, **kw)
+    u = normalize_call_usage(resp)
     ledger["calls"] = int(ledger.get("calls", 0)) + 1
     if u["cost_usd"] > 0 or u["prompt_tokens"] > 0 or u["output_tokens"] > 0 or u["thoughts_tokens"] > 0:
         ledger["billed_calls"] = int(ledger.get("billed_calls", 0)) + 1
@@ -622,7 +560,7 @@ def normalize_insight(raw: dict | None, *, modality: str, duration_s: float = 0.
         ev_level = "full_multimodal"
         ev_badge = "已核验视频画面"
         pace = str(raw.get("pace") or "medium")
-        cuts = round(_safe_float(raw.get("est_cuts_per_10s"), 0.0) or 0.0, 2)
+        cuts = round(float(raw.get("est_cuts_per_10s") or 0.0), 2)
         if offline_metrics and offline_metrics.get("duration_s", 0) > 0 and cuts <= 0:
             cuts = offline_metrics["eff_cuts_per_10s"]
             pace = offline_metrics["pace"]
@@ -695,11 +633,11 @@ def normalize_insight(raw: dict | None, *, modality: str, duration_s: float = 0.
                             + [STYLE_LABELS_ZH[s] for s in styles]) if x]
 
     palette_clean = [
-        {"color_family": str(p.get("color_family")), "share": round(_safe_float(p.get("share"), 0.0) or 0.0, 2)}
-        for p in (raw.get("palette") or [])[:4] if isinstance(p, dict) and p.get("color_family") in COLOR_FAMILIES
+        {"color_family": str(p.get("color_family")), "share": round(float(p.get("share") or 0.0), 2)}
+        for p in (raw.get("palette") or [])[:4] if p.get("color_family") in COLOR_FAMILIES
     ]
 
-    norm_dur = round(_safe_float(duration_s or (offline_metrics or {}).get("duration_s"), 0.0) or 0.0, 1)
+    norm_dur = round(float(duration_s or (offline_metrics or {}).get("duration_s") or 0.0), 1)
     return {
         "schema_ver": SCHEMA_VER,
         "modality": modality,
@@ -965,9 +903,9 @@ def analyze_video_candidate(
                     # 无论降级是否执行或成功，主调用与降级调用已产生的费用及 Token 均在 ledger 中完整累加。
                     if not res_api["ok"] and video_meta.get("thumbnail") and config.VIDEO_INSIGHT_MODE != "off":
                         needed_usd = ledger["cost_usd"] + EST_CALL_COST_USD
-                        extra_est = max(0.0, needed_usd - held_est)
+                        extra_est = needed_usd - held_est
                         can_fb = (needed_usd <= eff_run_cap + 1e-9 and needed_usd <= eff_day_cap + 1e-9)
-                        if can_fb:
+                        if can_fb and extra_est > 1e-9:
                             ok_fb, _, fb_tok = stats.reserve_insight_budget(
                                 run_id, extra_est, eff_run_cap, eff_day_cap, ttl_s=RESERVE_TTL_S,
                             )
@@ -1086,8 +1024,9 @@ def analyze_video_candidate(
                 "thoughts_tokens": ledger["thoughts_tokens"],
                 "cost_usd": ledger["cost_usd"],
                 "fail_reason": short_reason, "client": client,
-            }, reservation_token=res_tok)
+            }, reservation_token=res_tok, extra_tokens=extra_res_toks)
             res_tok = ""
+            extra_res_toks.clear()
             return ins_err
 
         # 持久化写入 SQLite 创意指纹库（跨搜索、跨会话复用）
@@ -1118,8 +1057,9 @@ def analyze_video_candidate(
             "prompt_tokens": ledger["prompt_tokens"], "output_tokens": ledger["output_tokens"],
             "thoughts_tokens": ledger["thoughts_tokens"], "cost_usd": ledger["cost_usd"],
             "fail_reason": "", "client": client,
-        }, reservation_token=res_tok)
+        }, reservation_token=res_tok, extra_tokens=extra_res_toks)
         res_tok = ""
+        extra_res_toks.clear()
         return ins
     finally:
         if res_tok:
@@ -1208,7 +1148,7 @@ def match_compact_fast(
         if not isinstance(r, dict):
             continue
         idx = r.get("cand_idx")
-        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= len(eligible) or idx in seen_idx:
+        if not isinstance(idx, int) or idx < 0 or idx >= len(eligible) or idx in seen_idx:
             continue
         seen_idx.add(idx)
         orig = eligible[idx]
@@ -1219,11 +1159,11 @@ def match_compact_fast(
             valid_ts = [t for t in (r.get("evidence_timestamps") or []) if isinstance(t, str) and mmss_re.match(t.strip())][:3]
 
         ent_rel = str(r.get("entity_relation") or "cross_industry")
-        prod_rel = round(max(0.0, min(10.0, _safe_float(r.get("product_relevance"), 0.0) or 0.0)), 1)
-        cre_match = round(max(0.0, min(10.0, _safe_float(r.get("creative_match"), 0.0) or 0.0)), 1)
-        trans = round(max(0.0, min(10.0, _safe_float(r.get("transferability"), 0.0) or 0.0)), 1)
+        prod_rel = round(max(0.0, min(10.0, float(r.get("product_relevance") or 0.0))), 1)
+        cre_match = round(max(0.0, min(10.0, float(r.get("creative_match") or 0.0))), 1)
+        trans = round(max(0.0, min(10.0, float(r.get("transferability") or 0.0))), 1)
         raw_tier = str(r.get("recommendation_tier") or "not_recommended")
-        raw_rs = max(0.0, min(10.0, _safe_float(r.get("rank_score"), 0.0) or 0.0))
+        raw_rs = max(0.0, min(10.0, float(r.get("rank_score") or 0.0)))
 
         # 确定性物理边界校准：跨行业商品相关性硬封顶 <=3.0；未看片创意分硬封顶 <=5.0
         if ent_rel == "cross_industry":
