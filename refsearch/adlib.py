@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -57,6 +58,17 @@ def _proxy(key: str) -> str:
     """tiktok_cc / meta_lib 可在 PLATFORM_PROXY 单独指定出口，否则沿用 tiktok / meta 的出口。"""
     fallback = {"tiktok_cc": "tiktok", "meta_lib": "meta"}[key]
     return config.PLATFORM_PROXY.get(key) or config.proxy_for(fallback)
+
+
+SLOT_WAIT = 300  # 广告情报是后台任务，排队等浏览器槽位可以等久一点
+
+
+@contextmanager
+def _slot(wait: float = SLOT_WAIT):
+    """和抖音解析 / TikTok 发现 / Meta 检索共用全进程无头浏览器槽位，控制内存。
+    等不到抛 config.BrowserBusyError（调用方据此区分「繁忙跳过」和真失败）。调用方不要在外面再套槽位。"""
+    with config.browser_slot(timeout=wait):
+        yield
 
 
 def _req_proxies(p: str) -> dict | None:
@@ -95,7 +107,7 @@ def _tk_capture_headers() -> dict:
     except ImportError:
         raise AdlibError("服务器未安装 playwright，无法取 TikTok Creative Center 签名")
     got: dict = {}
-    with sync_playwright() as pw:
+    with _slot(), sync_playwright() as pw:
         b = pw.chromium.launch(headless=True, proxy=_browser_proxy(_proxy("tiktok_cc")))
         try:
             page = b.new_context(locale="en-US", user_agent=UA,
@@ -421,7 +433,8 @@ def _meta_norm(o: dict, country: str) -> dict:
 
 
 def meta_ads(query: str = "", country: str = "US", active_only: bool = True, page_id: str = "",
-             limit: int = 30, video_only: bool = True, order: str = "impressions") -> list[dict]:
+             limit: int = 30, video_only: bool = True, order: str = "impressions",
+             slot_wait: float = SLOT_WAIT) -> list[dict]:
     if not query and not page_id:
         raise AdlibError("Meta 广告库需要 keyword 或 advertiser_id（主页 id）")
     try:
@@ -431,7 +444,7 @@ def meta_ads(query: str = "", country: str = "US", active_only: bool = True, pag
     country = (country or "ALL").upper()
     bodies: list[str] = []
     html = ""
-    with sync_playwright() as pw:
+    with _slot(slot_wait), sync_playwright() as pw:
         b = pw.chromium.launch(headless=True, proxy=_browser_proxy(_proxy("meta_lib")))
         try:
             page = b.new_context(locale="en-US", user_agent=UA,

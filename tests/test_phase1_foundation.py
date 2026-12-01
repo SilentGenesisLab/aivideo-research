@@ -184,6 +184,10 @@ class TestConfigAndLLM(unittest.TestCase):
 
 class TestBrowserSlotAndSearchers(unittest.TestCase):
     def test_browser_slot_busy_and_douyin_resolve_error(self):
+        # 默认槽位数改成了 2；这里固定成 1 个来测「占满后繁忙」
+        sem_patch = mock.patch.object(config, "BROWSER_SEM", threading.BoundedSemaphore(1))
+        sem_patch.start()
+        self.addCleanup(sem_patch.stop)
         held = threading.Event()
         release = threading.Event()
 

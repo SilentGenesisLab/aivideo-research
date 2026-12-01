@@ -938,6 +938,8 @@ def resolve_link(p: ResolveCreate, request: Request):
     大陆机房访问 B站网页会被 412 风控，和 YouTube/TikTok 一样走 PROXY_URL 出口。"""
     try:
         info = resolve.resolve_cached(p.url)
+    except resolve.ResolveBusy as e:
+        raise ApiError(503, "busy", str(e))
     except resolve.ResolveError as e:
         raise ApiError(400, "resolve_failed", str(e))
     base = _base(request)
@@ -980,6 +982,8 @@ def resolve_stream(url: str = Query(description="作品链接，或 POST /resolv
         raise ApiError(403, "forbidden", "播放链接无效或已过期，重新调用 POST /resolve")
     try:
         info = resolve.resolve_cached(url)
+    except resolve.ResolveBusy as e:
+        raise ApiError(503, "busy", str(e))
     except resolve.ResolveError as e:
         raise ApiError(400, "resolve_failed", str(e))
     up = resolve.open_upstream(info, range) if info.get("muxed", True) else None
@@ -1005,6 +1009,8 @@ def platform_items(name: str = Query(description="reference_platforms[].name"),
         items = platforms.fetch_items(name, q)
     except StopIteration:
         raise ApiError(404, "not_found", "该平台不支持直接抓取，请使用 search_url")
+    except config.BrowserBusyError as e:
+        raise ApiError(503, "busy", f"服务器无头浏览器繁忙，请稍后重试：{e}"[:300])
     except Exception as e:
         raise ApiError(502, "upstream_error", f"抓取失败：{e}"[:300])
     return [{**{k: it.get(k) for k in ("platform", "url", "title", "thumbnail", "duration")},

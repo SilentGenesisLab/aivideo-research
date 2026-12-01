@@ -31,10 +31,15 @@ class _Partial:
         self.t0 = time.time()
         self.update = getattr(progress, "update", None) or (lambda **kw: None)
         self.last = 0.0
+        self.sup_stage = ""  # 补召回阶段的阶段名
 
     def set(self, pct: float, stage: str, force: bool = False, **fields):
         with self.lock:
             self.data.update(fields)
+            # 进度只进不退：补召回阶段复用检索回调时，不会从 ~98% 跳回 55%
+            pct = max(pct, self.data["progress"].get("pct") or 0)
+            if self.sup_stage and stage.startswith("多平台检索"):
+                stage = self.sup_stage
             self.data["progress"] = {"pct": round(pct), "stage": stage, "rev": self.data["progress"]["rev"] + 1}
             self.update(pct=pct, stage=stage)
             if force or time.time() - self.last > 1:  # 高频事件（每次检索完成）最多每秒写一次
@@ -574,6 +579,7 @@ def run_search(image_path: str | None, brief: str = "", platforms=DEFAULT_SOURCE
                             if q_sup:
                                 sup_tasks.append((d["key"], pf, q_sup))
                 if sup_tasks:
+                    part.sup_stage = f"补召回：{len(still_empty)} 个空维度再检索一次"
                     tasks.extend(sup_tasks)
                     for pf in sup_fast:
                         src_stats[pf]["tasks"] = sum(1 for t in tasks if t[1] == pf)

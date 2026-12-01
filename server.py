@@ -35,7 +35,8 @@ _PROXY_HEADERS = ("x-forwarded-for", "x-real-ip", "x-forwarded-host", "x-forward
 _LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "localhost"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 _DENIED_SIGNED_TOP = frozenset({"_secrets", "_uploads", "_tasks", "_yt_cache", "_pro_cache", "_eval", "_thumbs"})
-_ALLOWED_RUN_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".m4v"})
+# yt-dlp 选到单文件格式时可能落成 mkv / flv，网页「已下载」链接也要能取到
+_ALLOWED_RUN_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".m4v", ".mkv", ".flv"})
 
 
 def _effective_password() -> str:
@@ -671,8 +672,11 @@ def platform_items(name: str, q: str):
 
 
 @app.get("/api/tasks")
-def task_list():
-    return [t for t in tasks.recent() if not str((t.get("meta") or {}).get("client") or "").strip()]
+def task_list(request: Request):
+    # shadow 模式的后台「视频核验」任务只给已解锁试用（或 assist 模式）的人看，普通用户界面保持不变
+    show_insight = _can_view_insights(request)[0]
+    return [t for t in tasks.recent() if not str((t.get("meta") or {}).get("client") or "").strip()
+            and (show_insight or t.get("kind") != "video-insight")]
 
 
 @app.get("/api/jobs/{jid}")

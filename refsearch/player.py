@@ -209,6 +209,10 @@ def relay(url: str, progress=None) -> dict:
     want = cdir / f"relay_{_key(url)}_x.mp4"
     if f.resolve() != want.resolve():
         f.replace(want)
+        try:  # 下载器按改名前的文件记了缓存索引，改名后要更新，否则索引指向不存在的文件、缓存永不命中
+            downloader._remember(url, RELAY_HEIGHT, want)
+        except (OSError, ValueError):
+            pass
     _prune()
     if progress:
         progress(f"拉取完成，用时 {time.time() - t:.0f}s")

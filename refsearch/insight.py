@@ -29,6 +29,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -38,6 +40,8 @@ from . import config, downloader, images, player, security, stats, tasks
 from .searchers import UA, canonical
 
 SCHEMA_VER = "v1.1"
+EST_USD_PER_VIDEO_SEC = 0.0003
+RESERVE_TTL_S = 1800.0
 EST_CALL_COST_USD = 0.0055  # 单次多模态调用保守预估（实测均值 $0.0047，用于跨任务/跨进程原子预留）
 
 _YT_WATCH_RE = re.compile(
@@ -378,6 +382,7 @@ def call_gemini_json(
         gen_cfg["responseSchema"] = response_schema
     if thinking_budget is not None:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
+    gen_cfg["maxOutputTokens"] = config.VIDEO_INSIGHT_MAX_OUTPUT_TOKENS  # 输出也计费，封顶
 
     url = f"{config.GEMINI_BASE_URL}/models/{config.GEMINI_MODEL}:generateContent"
     payload = json.dumps({"contents": [{"role": "user", "parts": parts}], "generationConfig": gen_cfg}).encode("utf-8")
@@ -386,42 +391,45 @@ def call_gemini_json(
     last_err = ""
     status = None
     t0 = time.time()
+    spent = 0.0          # 已经被上游计费的金额（含解析失败的那次），失败也要如实入账
+    tok = {"in": 0, "out": 0, "think": 0}
+    proxy = config.PLATFORM_PROXY.get("gemini") or config.proxy_for("youtube")
+    proxies = {"http": proxy, "https": proxy} if proxy else None  # 国内机房直连 Google 不通，走出口代理
     while attempts <= retries:
         attempts += 1
-        req = urllib.request.Request(
-            url, data=payload, method="POST",
-            headers={"Content-Type": "application/json", "x-goog-api-key": key},
-        )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status = resp.status
-                raw = json.loads(resp.read().decode("utf-8"))
-            lat_ms = int(round((time.time() - t0) * 1000))
-            usage = raw.get("usageMetadata") or {}
-            cand = (raw.get("candidates") or [{}])[0]
-            text = "".join(p.get("text", "") for p in ((cand.get("content") or {}).get("parts") or []) if not p.get("thought"))
-            t_in = int(usage.get("promptTokenCount") or 0)
-            t_out = int(usage.get("candidatesTokenCount") or 0)
-            t_think = int(usage.get("thoughtsTokenCount") or 0)
-            cost = round(
-                (t_in / 1e6) * config.GEMINI_PRICE_IN_PER_1M
-                + ((t_out + t_think) / 1e6) * config.GEMINI_PRICE_OUT_PER_1M,
-                6,
-            )
-            parsed = json.loads(text)
-            return {
-                "ok": True, "status": status, "latency_ms": lat_ms, "attempts": attempts,
-                "prompt_tokens": t_in, "output_tokens": t_out, "thoughts_tokens": t_think,
-                "cost_usd": cost, "data": parsed, "error": None,
-            }
-        except urllib.error.HTTPError as e:
-            status = e.code
-            body_err = e.read().decode("utf-8", errors="replace")[:300]
-            last_err = scrub(f"HTTP {e.code}: {body_err}")
-            if e.code not in (429, 500, 502, 503, 504):
-                break
-        except ValueError as e:
-            last_err = f"json_decode_error: {str(e)[:160]}"
+            r = requests.post(url, data=payload, timeout=timeout, proxies=proxies,
+                              headers={"Content-Type": "application/json", "x-goog-api-key": key})
+            status = r.status_code
+            if status >= 400:
+                last_err = scrub(f"HTTP {status}: {r.text[:300]}")
+                if status not in (429, 500, 502, 503, 504):
+                    break
+            else:
+                raw = r.json()
+                usage = raw.get("usageMetadata") or {}
+                cand = (raw.get("candidates") or [{}])[0]
+                text = "".join(p.get("text", "") for p in ((cand.get("content") or {}).get("parts") or [])
+                               if not p.get("thought"))
+                t_in = int(usage.get("promptTokenCount") or 0)
+                t_out = int(usage.get("candidatesTokenCount") or 0)
+                t_think = int(usage.get("thoughtsTokenCount") or 0)
+                tok["in"] += t_in
+                tok["out"] += t_out
+                tok["think"] += t_think
+                spent += (t_in / 1e6) * config.GEMINI_PRICE_IN_PER_1M \
+                    + ((t_out + t_think) / 1e6) * config.GEMINI_PRICE_OUT_PER_1M
+                try:
+                    parsed = json.loads(text)
+                except ValueError as e:
+                    # 模型已经回了 200 并计费：不重发整段视频（重发会再付一次全价），如实记账后返回失败
+                    last_err = f"json_decode_error: {str(e)[:160]}; finish={cand.get('finishReason')}"
+                    break
+                return {
+                    "ok": True, "status": status, "latency_ms": int(round((time.time() - t0) * 1000)),
+                    "attempts": attempts, "prompt_tokens": tok["in"], "output_tokens": tok["out"],
+                    "thoughts_tokens": tok["think"], "cost_usd": round(spent, 6), "data": parsed, "error": None,
+                }
         except Exception as e:
             last_err = scrub(f"{type(e).__name__}: {str(e)[:200]}")
         if attempts <= retries:
@@ -429,8 +437,9 @@ def call_gemini_json(
 
     return {
         "ok": False, "status": status, "latency_ms": int(round((time.time() - t0) * 1000)),
-        "attempts": attempts, "prompt_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
-        "cost_usd": 0.0, "data": None, "error": last_err or "unknown_error",
+        "attempts": attempts, "prompt_tokens": tok["in"], "output_tokens": tok["out"],
+        "thoughts_tokens": tok["think"], "cost_usd": round(spent, 6), "data": None,
+        "error": last_err or "unknown_error",
     }
 
 
@@ -758,6 +767,9 @@ def analyze_video_candidate(
 
     # 2. 路径预判（先排除已知不可直取且本地无缓存的受限平台，不消耗预算槽位）
     yt_url = extract_public_youtube_url(url)
+    # YouTube 链接整片直传按全片时长计费：时长未知或超过故事板阈值时不走直传，改走下载 + 故事板关键帧（费用固定）
+    if yt_url and not (0 < dur_hint <= config.VIDEO_INSIGHT_STORYBOARD_SEC):
+        yt_url = None
     local_mp4 = None if yt_url else _find_existing_local_mp4(url, run_dir)
     if not yt_url and not local_mp4:
         if pf == "抖音" and not Path(config.DOUYIN_COOKIES_FILE).is_file():
@@ -789,7 +801,11 @@ def analyze_video_candidate(
     eff_run_cap = config.VIDEO_INSIGHT_RUN_BUDGET_USD if run_cap is None else float(run_cap)
     eff_day_cap = config.VIDEO_INSIGHT_DAILY_BUDGET_USD if day_cap is None else float(day_cap)
     res_tok = ""
-    ok_bud, bud_reason, res_tok = stats.reserve_insight_budget(run_id, EST_CALL_COST_USD, eff_run_cap, eff_day_cap)
+    # 预留按时长估：直传视频约每秒 $0.0003（≈300 token/s × $0.75/1M + 输出），故事板/封面按固定估计
+    est = max(EST_CALL_COST_USD, EST_USD_PER_VIDEO_SEC * dur_hint) if yt_url else EST_CALL_COST_USD
+    # 预留有效期要覆盖最长调用：(retries+1) × 180s 超时 + 封面兜底一次 + 下载/抽帧
+    ok_bud, bud_reason, res_tok = stats.reserve_insight_budget(run_id, est, eff_run_cap, eff_day_cap,
+                                                               ttl_s=RESERVE_TTL_S)
     if not ok_bud:
         ins = normalize_insight(None, modality="metadata_unwatched", fail_reason=bud_reason)
         stats.log_insight_event({

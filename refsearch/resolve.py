@@ -52,9 +52,13 @@ class ResolveError(RuntimeError):
     pass
 
 
-# 一台机器 961MB 内存，开一个无头浏览器就占 300~500MB；与 discover / meta_ads 共用全进程槽位
+class ResolveBusy(ResolveError):
+    """浏览器槽位繁忙：临时性的，接口层映射成 503，让调用方稍后重试。"""
+
+
+# 无头浏览器与 discover / meta_ads / adlib 共用全进程槽位（config.BROWSER_MAX_CONCURRENCY）
 _DOUYIN_LOCK = config.BROWSER_SEM
-_DOUYIN_WAIT_TIMEOUT = 25
+_DOUYIN_WAIT_TIMEOUT = 45
 
 # 解析结果缓存：直链会过期，且页面 URL 就是同一作品
 _CACHE: dict[str, tuple[float, dict]] = {}
@@ -349,7 +353,7 @@ def _douyin(url: str) -> dict:
                 finally:
                     browser.close()
     except config.BrowserBusyError:
-        raise ResolveError("服务器无头浏览器繁忙（有其他解析或检索任务正在执行），请稍后重试")
+        raise ResolveBusy("服务器无头浏览器繁忙（有其他解析或检索任务正在执行），请稍后重试")
 
     if not found.get("url"):
         raise ResolveError(found.get("blocked")

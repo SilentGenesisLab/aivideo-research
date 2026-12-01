@@ -530,14 +530,16 @@ def _meta_scrape(query: str, limit: int, wait_timeout: float = 90) -> list[dict]
     country = (config.META_AD_LIBRARY_COUNTRIES or ["US"])[0].strip() or "US"
     got: list[dict] = []
     fallback_dom = False
-    with config.browser_slot(timeout=wait_timeout):
-        try:
-            from . import adlib
-            got = adlib.meta_ads(query, country, True, "", limit)
-        except (LookupError, TypeError, ValueError, AttributeError):
-            fallback_dom = True
-        except Exception as e:
-            raise RuntimeError(f"Meta 广告库抓取失败：{str(e)[:200]}") from e
+    # 槽位由 adlib.meta_ads 自己按 wait_timeout 获取；这里不能再套一层，否则嵌套占两个槽位（槽位=1 时必然超时）
+    try:
+        from . import adlib
+        got = adlib.meta_ads(query, country, True, "", limit, slot_wait=wait_timeout)
+    except config.BrowserBusyError:
+        raise
+    except (LookupError, TypeError, ValueError, AttributeError):
+        fallback_dom = True
+    except Exception as e:
+        raise RuntimeError(f"Meta 广告库抓取失败：{str(e)[:200]}") from e
     if got:
         _CALL_META.backend = "adlib_graphql"
         return [_video(
@@ -1386,17 +1388,31 @@ def _polite_wait(host: str) -> None:
             _dig_last_ts = time.time()
 
 
+# 国内站直连；其余（Stash / Motionographer / Ads of the World / Vimeo oEmbed）在国内机房直连不通，走出口代理
+_PRO_DIRECT_HOSTS = ("xinpianchang.com", "xpccdn.com", "digitaling.com")
+
+
+def _pro_proxies(host: str) -> dict | None:
+    if host == "" or any(host == h or host.endswith("." + h) for h in _PRO_DIRECT_HOSTS):
+        return None
+    p = config.PLATFORM_PROXY.get("pro_intl") or config.proxy_for("youtube")
+    return {"http": p, "https": p} if p else None
+
+
 def _stateless_get(url: str, params: dict | None = None, timeout: float = 12.0,
                    max_bytes: int = 3 * 1024 * 1024) -> str:
-    """无状态安全礼貌拉取（不累积跨页追踪 Cookie），统一委托 security.safe_get 逐跳执行公网 DNS 与对端套接口 IP 核验。"""
+    """无状态安全礼貌拉取（不累积跨页追踪 Cookie），统一委托 security.safe_get 逐跳执行公网 DNS 与对端套接口 IP 核验。
+    海外站点走出口代理（代理端解析域名，跳过本机 DNS 判定）。"""
     from . import security
     req = requests.PreparedRequest()
     req.prepare_url(url, params)
     cur = req.url or url
     headers = {"User-Agent": _PRO_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    host = (urllib.parse.urlparse(cur).hostname or "").lower()
     _polite_wait(urllib.parse.urlparse(cur).netloc.lower())
     final_url, status, _, body = security.safe_get(
         cur, headers=headers, timeout=timeout, max_redirects=4, max_bytes=max_bytes,
+        proxies=_pro_proxies(host),
     )
     if status >= 400:
         resp = requests.Response()
@@ -1435,6 +1451,8 @@ def parse_xinpianchang_ssr(raw_html: str, limit: int = 8) -> list[dict]:
         pub_m = re.search(r'"publish_time"\s*:\s*(\d{9,13})', chunk)
 
         dur = int(dur_m.group(1)) if dur_m else None
+        # 2026-12-01 实测搜索页与媒体接口的 duration 都是秒；保留 >7200 视为毫秒的兜底（兼容个别毫秒变体）。
+        # 误判只发生在 2 小时以上的长片或 7.2 秒以内的毫秒值，新片场上几乎没有
         if dur and dur > 7200:
             dur //= 1000
         views = int(view_m.group(1)) if view_m else None
@@ -1523,7 +1541,7 @@ def resolve_xinpianchang_mp4(url: str, max_height: int = 720) -> dict:
         chosen = (max(under_cap, key=lambda x: x["height"])
                   if under_cap else min(playable, key=lambda x: x["height"] or 9999))
         dur = data.get("duration")
-        if isinstance(dur, int) and dur > 7200:
+        if isinstance(dur, int) and dur > 7200:  # 实测是秒；>7200 视为毫秒的兜底，见 parse_xinpianchang_ssr
             dur //= 1000
         res = {
             "ok": True,

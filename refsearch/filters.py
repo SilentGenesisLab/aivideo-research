@@ -236,8 +236,6 @@ def rank_hint(f: dict) -> str:
 
 
 # ---------------- 检索后：筛选 ----------------
-_PRO_DURATION_GUARD_SOURCES = frozenset({"xinpianchang", "digitaling", "stash_motion", "adsoftheworld"})
-_PRO_DURATION_GUARD_PLATFORMS = frozenset({"新片场", "数英", "Ads of the World", "Vimeo"})
 
 
 def guess_type(v: dict) -> str:
@@ -254,14 +252,13 @@ def _text(v: dict) -> str:
 
 def pre_filter(v: dict, f: dict, default_max: int) -> str | None:
     """重排前的硬筛选（省掉 AI 打分成本）。
-    本分支收窄硬时长未知拦截范围至新增/改造专业渠道（新片场/数英/Stash/AOTW），保持投放侧广告库及既有渠道兼容（全局治理留待 P0）。"""
+    时长未知的条目一律放行：数英案例页、AOTW/Stash 内嵌的 YouTube 拿不到秒数，整批丢弃会让这些渠道在
+    带时长要求的检索里静默 0 条。放行后由 cap_unknown_duration 在硬时长约束下封顶 7 分并注明「时长未知，需看片确认」，
+    与 Meta / Google 投放广告库同一口径。"""
     d = v.get("duration")
     hi = f["max_duration"] or default_max
     if d is None:
-        src = v.get("source")
-        in_pro_scope = (src in _PRO_DURATION_GUARD_SOURCES) if src else (v.get("platform") in _PRO_DURATION_GUARD_PLATFORMS)
-        if has_hard_duration(f) and in_pro_scope:
-            return "duration"
+        pass
     elif d <= 0 or d < max(5, f["min_duration"]) or (hi and d > hi):
         return "duration"
     text = _text(v)
