@@ -362,6 +362,129 @@ def _make_storyboard_grid(src: Path, dest: Path, dur: float, all_cuts: list[floa
     return stamps
 
 
+def _safe_int(val, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return default
+
+
+def _safe_float(val, default: float | None = None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _first_num(*vals) -> float | None:
+    for v in vals:
+        f = _safe_float(v, None)
+        if f is not None:
+            return f
+    return None
+
+
+def compute_token_cost(prompt_tokens: int = 0, output_tokens: int = 0, thoughts_tokens: int = 0) -> float:
+    """按当前模型 Token 单价折算美元费用（供无显式账单金额的上游响应兜底使用）。"""
+    p_in = max(0, _safe_int(prompt_tokens, 0))
+    p_out = max(0, _safe_int(output_tokens, 0))
+    p_th = max(0, _safe_int(thoughts_tokens, 0))
+    return (p_in / 1e6) * config.GEMINI_PRICE_IN_PER_1M + ((p_out + p_th) / 1e6) * config.GEMINI_PRICE_OUT_PER_1M
+
+
+def normalize_call_usage(
+    resp: dict | None,
+    *,
+    cny_per_usd: float = 7.2,
+    points_per_usd: float = 0.0,
+) -> dict:
+    """通道无关的单次模型调用用量与费用归一化（兼容 Google 直连与后续 AI 中台异步任务账单）：
+    - 支持顶层扁平字段与嵌套 usage / usageMetadata / result.usage；
+    - 优先信任上游显式返回的账单金额（cost_usd，或按汇率/积分比折算的 cost_cny / points），
+      即使中台未返回细分 Token 或不含 thoughtsTokenCount 也能如实记账；
+    - 当无显式金额字段时，自动回退按 Token 用量与单价折算。
+    """
+    if not isinstance(resp, dict):
+        return {"latency_ms": 0, "prompt_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0, "cost_usd": 0.0}
+    res_inner = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+    u = resp.get("usage") or resp.get("usageMetadata") or res_inner.get("usage") or {}
+    if not isinstance(u, dict):
+        u = {}
+
+    p_in = max(0, _safe_int(_first_num(
+        resp.get("prompt_tokens"), u.get("prompt_tokens"), u.get("input_tokens"), u.get("promptTokenCount"),
+    ), 0))
+    p_out = max(0, _safe_int(_first_num(
+        resp.get("output_tokens"), u.get("output_tokens"), u.get("completion_tokens"), u.get("candidatesTokenCount"),
+    ), 0))
+    p_th = max(0, _safe_int(_first_num(
+        resp.get("thoughts_tokens"), u.get("thoughts_tokens"), u.get("reasoning_tokens"), u.get("thoughtsTokenCount"),
+    ), 0))
+    lat_ms = max(0, _safe_int(_first_num(resp.get("latency_ms"), resp.get("infer_ms"), u.get("latency_ms")), 0))
+
+    usd = _first_num(resp.get("cost_usd"), u.get("cost_usd"), res_inner.get("cost_usd"))
+    if usd is None:
+        cny = _first_num(resp.get("cost_cny"), u.get("cost_cny"), res_inner.get("cost_cny"))
+        if cny is None:
+            cur = str(resp.get("currency") or u.get("currency") or res_inner.get("currency") or "").strip().upper()
+            raw_cost = _first_num(resp.get("cost"), u.get("cost"), res_inner.get("cost"))
+            if raw_cost is not None and cur in ("CNY", "RMB"):
+                cny = raw_cost
+            elif raw_cost is not None and cur == "USD":
+                usd = raw_cost
+        if usd is None and cny is not None and cny_per_usd > 0:
+            usd = cny / float(cny_per_usd)
+    if usd is None and points_per_usd > 0:
+        pts = _first_num(resp.get("points"), resp.get("cost_points"), u.get("points"), res_inner.get("points"))
+        if pts is not None:
+            usd = pts / float(points_per_usd)
+    if usd is None:
+        usd = compute_token_cost(p_in, p_out, p_th)
+
+    return {
+        "latency_ms": lat_ms,
+        "prompt_tokens": p_in,
+        "output_tokens": p_out,
+        "thoughts_tokens": p_th,
+        "cost_usd": round(max(0.0, float(usd)), 6),
+    }
+
+
+def new_usage_ledger() -> dict:
+    """初始化单条候选跨多次调用（主路径 + 降级兜底）的累计账本。"""
+    return {
+        "calls": 0,
+        "billed_calls": 0,
+        "infer_ms": 0,
+        "prompt_tokens": 0,
+        "output_tokens": 0,
+        "thoughts_tokens": 0,
+        "cost_usd": 0.0,
+    }
+
+
+def record_call_usage(ledger: dict, resp: dict | None, **kw) -> dict:
+    """将单次调用（无论成功、解析失败还是降级前调用）的实际消耗累加至候选账本，防止后续调用覆盖漏记账。"""
+    u = normalize_call_usage(resp, **kw)
+    ledger["calls"] = int(ledger.get("calls", 0)) + 1
+    if u["cost_usd"] > 0 or u["prompt_tokens"] > 0 or u["output_tokens"] > 0 or u["thoughts_tokens"] > 0:
+        ledger["billed_calls"] = int(ledger.get("billed_calls", 0)) + 1
+    ledger["infer_ms"] = int(ledger.get("infer_ms", 0)) + u["latency_ms"]
+    ledger["prompt_tokens"] = int(ledger.get("prompt_tokens", 0)) + u["prompt_tokens"]
+    ledger["output_tokens"] = int(ledger.get("output_tokens", 0)) + u["output_tokens"]
+    ledger["thoughts_tokens"] = int(ledger.get("thoughts_tokens", 0)) + u["thoughts_tokens"]
+    ledger["cost_usd"] = round(float(ledger.get("cost_usd", 0.0)) + u["cost_usd"], 6)
+    return u
+
+
 def call_gemini_json(
     parts: list[dict],
     *,
@@ -417,8 +540,7 @@ def call_gemini_json(
                 tok["in"] += t_in
                 tok["out"] += t_out
                 tok["think"] += t_think
-                spent += (t_in / 1e6) * config.GEMINI_PRICE_IN_PER_1M \
-                    + ((t_out + t_think) / 1e6) * config.GEMINI_PRICE_OUT_PER_1M
+                spent += compute_token_cost(t_in, t_out, t_think)
                 try:
                     parsed = json.loads(text)
                 except ValueError as e:
@@ -500,7 +622,7 @@ def normalize_insight(raw: dict | None, *, modality: str, duration_s: float = 0.
         ev_level = "full_multimodal"
         ev_badge = "已核验视频画面"
         pace = str(raw.get("pace") or "medium")
-        cuts = round(float(raw.get("est_cuts_per_10s") or 0.0), 2)
+        cuts = round(_safe_float(raw.get("est_cuts_per_10s"), 0.0) or 0.0, 2)
         if offline_metrics and offline_metrics.get("duration_s", 0) > 0 and cuts <= 0:
             cuts = offline_metrics["eff_cuts_per_10s"]
             pace = offline_metrics["pace"]
@@ -573,11 +695,11 @@ def normalize_insight(raw: dict | None, *, modality: str, duration_s: float = 0.
                             + [STYLE_LABELS_ZH[s] for s in styles]) if x]
 
     palette_clean = [
-        {"color_family": str(p.get("color_family")), "share": round(float(p.get("share") or 0.0), 2)}
-        for p in (raw.get("palette") or [])[:4] if p.get("color_family") in COLOR_FAMILIES
+        {"color_family": str(p.get("color_family")), "share": round(_safe_float(p.get("share"), 0.0) or 0.0, 2)}
+        for p in (raw.get("palette") or [])[:4] if isinstance(p, dict) and p.get("color_family") in COLOR_FAMILIES
     ]
 
-    norm_dur = round(float(duration_s or (offline_metrics or {}).get("duration_s") or 0.0), 1)
+    norm_dur = round(_safe_float(duration_s or (offline_metrics or {}).get("duration_s"), 0.0) or 0.0, 1)
     return {
         "schema_ver": SCHEMA_VER,
         "modality": modality,
@@ -821,6 +943,9 @@ def analyze_video_candidate(
     offline_m: dict | None = None
     res_api: dict | None = None
     fail_reason = ""
+    ledger = new_usage_ledger()
+    held_est = est
+    extra_res_toks: list[str] = []
     t_prep0 = time.time()
 
     try:
@@ -835,23 +960,39 @@ def analyze_video_candidate(
                         parts, response_schema=FINGERPRINT_RESPONSE_SCHEMA,
                         thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
                     )
-                    # 若公开链接受地区/私享限制被拒，尝试回退外站公开缩略图做单帧弱核验
-                    if not res_api["ok"] and video_meta.get("thumbnail"):
-                        t_cov0 = time.time()
-                        thumb_webp = images.remote_thumb(video_meta["thumbnail"], 480)
-                        fetch_ms += int(round((time.time() - t_cov0) * 1000))
-                        if thumb_webp and thumb_webp.is_file():
-                            cov_jpg = td_path / "cover.jpg"
-                            with Image.open(thumb_webp) as im:
-                                im.convert("RGB").save(cov_jpg, quality=82)
-                            modality = "cover_only"
-                            prompt_cov = _build_extraction_prompt(video_meta, modality)
-                            b64 = base64.b64encode(cov_jpg.read_bytes()).decode("ascii")
-                            res_api = call_gemini_json(
-                                [{"inlineData": {"mimeType": "image/jpeg", "data": b64}}, {"text": prompt_cov}],
-                                response_schema=FINGERPRINT_RESPONSE_SCHEMA,
-                                thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
+                    record_call_usage(ledger, res_api)
+                    # 若公开链接受地区/私享限制被拒或解析失败，在未熔断且剩余预算充足的前提下回退外站缩略图弱核验；
+                    # 无论降级是否执行或成功，主调用与降级调用已产生的费用及 Token 均在 ledger 中完整累加。
+                    if not res_api["ok"] and video_meta.get("thumbnail") and config.VIDEO_INSIGHT_MODE != "off":
+                        needed_usd = ledger["cost_usd"] + EST_CALL_COST_USD
+                        extra_est = max(0.0, needed_usd - held_est)
+                        can_fb = (needed_usd <= eff_run_cap + 1e-9 and needed_usd <= eff_day_cap + 1e-9)
+                        if can_fb:
+                            ok_fb, _, fb_tok = stats.reserve_insight_budget(
+                                run_id, extra_est, eff_run_cap, eff_day_cap, ttl_s=RESERVE_TTL_S,
                             )
+                            if ok_fb:
+                                extra_res_toks.append(fb_tok)
+                                held_est += extra_est
+                            else:
+                                can_fb = False
+                        if can_fb:
+                            t_cov0 = time.time()
+                            thumb_webp = images.remote_thumb(video_meta["thumbnail"], 480)
+                            fetch_ms += int(round((time.time() - t_cov0) * 1000))
+                            if thumb_webp and thumb_webp.is_file():
+                                cov_jpg = td_path / "cover.jpg"
+                                with Image.open(thumb_webp) as im:
+                                    im.convert("RGB").save(cov_jpg, quality=82)
+                                modality = "cover_only"
+                                prompt_cov = _build_extraction_prompt(video_meta, modality)
+                                b64 = base64.b64encode(cov_jpg.read_bytes()).decode("ascii")
+                                res_api = call_gemini_json(
+                                    [{"inlineData": {"mimeType": "image/jpeg", "data": b64}}, {"text": prompt_cov}],
+                                    response_schema=FINGERPRINT_RESPONSE_SCHEMA,
+                                    thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
+                                )
+                                record_call_usage(ledger, res_api)
                 else:
                     t_f0 = time.time()
                     if not local_mp4:
@@ -885,6 +1026,7 @@ def analyze_video_candidate(
                                 response_schema=FINGERPRINT_RESPONSE_SCHEMA,
                                 thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
                             )
+                            record_call_usage(ledger, res_api)
                         else:
                             fail_reason = "storyboard_build_failed"
                     else:
@@ -906,6 +1048,7 @@ def analyze_video_candidate(
                                 response_schema=FINGERPRINT_RESPONSE_SCHEMA,
                                 thinking_budget=config.VIDEO_INSIGHT_THINKING_BUDGET,
                             )
+                            record_call_usage(ledger, res_api)
         except subprocess.TimeoutExpired:
             fetch_ms = max(fetch_ms, int(round((time.time() - t_prep0) * 1000)))
             fail_reason = "local_preprocess_timeout"
@@ -913,28 +1056,39 @@ def analyze_video_candidate(
             fetch_ms = max(fetch_ms, int(round((time.time() - t_prep0) * 1000)))
             fail_reason = f"preprocess_error:{type(e).__name__}"
 
+        ins: dict | None = None
+        card = ""
+        if res_api and res_api.get("ok"):
+            try:
+                eff_dur = (offline_m or {}).get("duration_s") or dur_hint
+                ins = normalize_insight(res_api["data"], modality=modality, duration_s=eff_dur, offline_metrics=offline_m)
+                card = build_compact_card(ins, title=title, platform=pf, duration_s=eff_dur)
+                ins["compact_card"] = card
+            except Exception as e:
+                fail_reason = f"postprocess_error:{type(e).__name__}"
+                res_api = {**res_api, "ok": False, "error": fail_reason}
+
         total_ms = int(round((time.time() - t_start) * 1000))
-        if not res_api or not res_api["ok"]:
+        if not res_api or not res_api["ok"] or ins is None:
             err_tag = (res_api or {}).get("error") or fail_reason or "gemini_api_failed"
-            short_reason = err_tag.split(":", 1)[0][:48] if not err_tag.startswith("preprocess_error:") else err_tag[:48]
-            ins = normalize_insight(None, modality="metadata_unwatched", fail_reason=short_reason)
+            short_reason = (
+                err_tag[:48]
+                if err_tag.startswith(("preprocess_error:", "postprocess_error:"))
+                else err_tag.split(":", 1)[0][:48]
+            )
+            ins_err = normalize_insight(None, modality="metadata_unwatched", fail_reason=short_reason)
             stats.log_insight_event({
                 "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "error",
                 "modality": modality, "evidence_level": "metadata_unwatched", "risk_level": "unverified",
-                "fetch_ms": fetch_ms, "infer_ms": (res_api or {}).get("latency_ms", 0), "total_ms": total_ms,
-                "prompt_tokens": (res_api or {}).get("prompt_tokens", 0),
-                "output_tokens": (res_api or {}).get("output_tokens", 0),
-                "thoughts_tokens": (res_api or {}).get("thoughts_tokens", 0),
-                "cost_usd": (res_api or {}).get("cost_usd", 0.0),
+                "fetch_ms": fetch_ms, "infer_ms": ledger["infer_ms"], "total_ms": total_ms,
+                "prompt_tokens": ledger["prompt_tokens"],
+                "output_tokens": ledger["output_tokens"],
+                "thoughts_tokens": ledger["thoughts_tokens"],
+                "cost_usd": ledger["cost_usd"],
                 "fail_reason": short_reason, "client": client,
             }, reservation_token=res_tok)
             res_tok = ""
-            return ins
-
-        eff_dur = (offline_m or {}).get("duration_s") or dur_hint
-        ins = normalize_insight(res_api["data"], modality=modality, duration_s=eff_dur, offline_metrics=offline_m)
-        card = build_compact_card(ins, title=title, platform=pf, duration_s=eff_dur)
-        ins["compact_card"] = card
+            return ins_err
 
         # 持久化写入 SQLite 创意指纹库（跨搜索、跨会话复用）
         stats.save_cached_insight({
@@ -960,9 +1114,9 @@ def analyze_video_candidate(
         stats.log_insight_event({
             "run_id": run_id, "canonical_url": cu, "platform": pf, "status": "api_ok",
             "modality": modality, "evidence_level": ins["evidence_level"], "risk_level": ins["risk_level"],
-            "fetch_ms": fetch_ms, "infer_ms": res_api["latency_ms"], "total_ms": total_ms,
-            "prompt_tokens": res_api["prompt_tokens"], "output_tokens": res_api["output_tokens"],
-            "thoughts_tokens": res_api["thoughts_tokens"], "cost_usd": res_api["cost_usd"],
+            "fetch_ms": fetch_ms, "infer_ms": ledger["infer_ms"], "total_ms": total_ms,
+            "prompt_tokens": ledger["prompt_tokens"], "output_tokens": ledger["output_tokens"],
+            "thoughts_tokens": ledger["thoughts_tokens"], "cost_usd": ledger["cost_usd"],
             "fail_reason": "", "client": client,
         }, reservation_token=res_tok)
         res_tok = ""
@@ -970,6 +1124,8 @@ def analyze_video_candidate(
     finally:
         if res_tok:
             stats.release_insight_budget(res_tok)
+        for etok in extra_res_toks:
+            stats.release_insight_budget(etok)
 
 
 def match_compact_fast(
@@ -1030,9 +1186,18 @@ def match_compact_fast(
         thinking_budget=thinking_budget,
         temperature=0.1,
     )
+    usage = normalize_call_usage(res)
     if not res["ok"] or not isinstance(res.get("data"), dict):
-        return {"ok": False, "cost_usd": res.get("cost_usd", 0.0), "latency_ms": res.get("latency_ms", 0),
-                "items": [], "error": res.get("error")}
+        return {
+            "ok": False,
+            "cost_usd": usage["cost_usd"],
+            "latency_ms": usage["latency_ms"],
+            "prompt_tokens": usage["prompt_tokens"],
+            "output_tokens": usage["output_tokens"],
+            "thoughts_tokens": usage["thoughts_tokens"],
+            "items": [],
+            "error": res.get("error"),
+        }
 
     raw_items = res["data"].get("candidates") or []
     seen_idx: set[int] = set()
@@ -1043,7 +1208,7 @@ def match_compact_fast(
         if not isinstance(r, dict):
             continue
         idx = r.get("cand_idx")
-        if not isinstance(idx, int) or idx < 0 or idx >= len(eligible) or idx in seen_idx:
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= len(eligible) or idx in seen_idx:
             continue
         seen_idx.add(idx)
         orig = eligible[idx]
@@ -1054,11 +1219,11 @@ def match_compact_fast(
             valid_ts = [t for t in (r.get("evidence_timestamps") or []) if isinstance(t, str) and mmss_re.match(t.strip())][:3]
 
         ent_rel = str(r.get("entity_relation") or "cross_industry")
-        prod_rel = round(max(0.0, min(10.0, float(r.get("product_relevance") or 0.0))), 1)
-        cre_match = round(max(0.0, min(10.0, float(r.get("creative_match") or 0.0))), 1)
-        trans = round(max(0.0, min(10.0, float(r.get("transferability") or 0.0))), 1)
+        prod_rel = round(max(0.0, min(10.0, _safe_float(r.get("product_relevance"), 0.0) or 0.0)), 1)
+        cre_match = round(max(0.0, min(10.0, _safe_float(r.get("creative_match"), 0.0) or 0.0)), 1)
+        trans = round(max(0.0, min(10.0, _safe_float(r.get("transferability"), 0.0) or 0.0)), 1)
         raw_tier = str(r.get("recommendation_tier") or "not_recommended")
-        raw_rs = max(0.0, min(10.0, float(r.get("rank_score") or 0.0)))
+        raw_rs = max(0.0, min(10.0, _safe_float(r.get("rank_score"), 0.0) or 0.0))
 
         # 确定性物理边界校准：跨行业商品相关性硬封顶 <=3.0；未看片创意分硬封顶 <=5.0
         if ent_rel == "cross_industry":
@@ -1102,11 +1267,11 @@ def match_compact_fast(
     out_items.sort(key=lambda x: (x["recommendation_tier"] != "not_recommended", x["rank_score"], x["creative_match"]), reverse=True)
     return {
         "ok": True,
-        "cost_usd": res["cost_usd"],
-        "latency_ms": res["latency_ms"],
-        "prompt_tokens": res["prompt_tokens"],
-        "output_tokens": res["output_tokens"],
-        "thoughts_tokens": res["thoughts_tokens"],
+        "cost_usd": usage["cost_usd"],
+        "latency_ms": usage["latency_ms"],
+        "prompt_tokens": usage["prompt_tokens"],
+        "output_tokens": usage["output_tokens"],
+        "thoughts_tokens": usage["thoughts_tokens"],
         "filtered_high_risk": len(candidates) - len(eligible),
         "items": out_items[:top_k],
     }
