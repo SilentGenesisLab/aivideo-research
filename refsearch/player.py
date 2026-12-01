@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 import requests
 
 from . import config, downloader, security
-from .searchers import UA
+from .searchers import UA, canonical
 
 CACHE_DIR = config.RUNS_DIR / "_cache"
 CACHE_LIMIT = config.PLAY_CACHE_LIMIT_MB * 1024 ** 2  # 中转缓存上限（默认 3GB，可用 PLAY_CACHE_LIMIT_MB 调），超出删最旧的
@@ -155,6 +155,11 @@ def resolve(url: str) -> dict:
         return {"kind": "iframe", "src": e}
     if cached := cached_file(url):
         return {"kind": "video", "src": cached}
+    cu = canonical(url)
+    if cu.startswith("https://www.xinpianchang.com/a"):
+        # 新片场 CDN (xpccdn.com) 强校验 Referer: https://www.xinpianchang.com/，浏览器跨域 <video> 直连会返 403；
+        # 直接走服务端中转拉取免登 360p/720p 缓存至 _cache，兼顾 Web 原生播放埋点与 /api/v1 签名直链交付。
+        return {"kind": "relay", "src": None}
     if "iqiyi.com" not in urlparse(url).netloc:
         if found := _page_embed(url):
             return found

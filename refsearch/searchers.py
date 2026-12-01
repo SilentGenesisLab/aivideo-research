@@ -1285,29 +1285,6 @@ def _parse_acfun(t: str, limit: int = 8) -> list[dict]:
     return out[:limit]
 
 
-def search_digitaling(query: str, limit: int = 8) -> list[dict]:
-    """数英：国内最大的广告案例库。返回的是案例页（含视频与创意说明），优先带视频的案例。"""
-    # 数英本身就是广告库，关键词里的“广告/TVC”等词反而会让结果变少
-    kw = " ".join(w for w in query.split()
-                  if not re.fullmatch(r"(广告片?|TVC|tvc|创意|短片|宣传片|视频|获奖)", w)) or query
-    r = _direct.get("https://www.digitaling.com/search/projects", params={"kw": kw}, timeout=15)
-    r.raise_for_status()
-    t = r.text
-    out, seen = [], set()
-    pat = (r'<a href="(https://www\.digitaling\.com/projects/(\d+)\.html)"[^>]*class="thumb[^"]*">'
-           r'\s*<img src="([^"]*)" alt="([^"]*)"')  # 标题含 <em> 高亮，不能用 [^>]* 跨过去
-    for m in re.finditer(pat, t):
-        url, pid, img, title = m.groups()
-        if pid in seen:
-            continue
-        seen.add(pid)
-        has_video = "gicon_video" in t[m.end():m.end() + 300]
-        out.append(_video("数英", pid, url, re.sub(r"<[^>]+>", "", html.unescape(title)), "",
-                          None, None, img, "含视频" if has_video else "图文案例"))
-    out.sort(key=lambda v: v["description"] != "含视频")
-    return out[:limit]
-
-
 def search_dailymotion(query: str, limit: int = 8) -> list[dict]:
     r = _direct.get("https://api.dailymotion.com/videos", params={
         "search": query, "limit": limit,
@@ -1320,6 +1297,528 @@ def search_dailymotion(query: str, limit: int = 8) -> list[dict]:
                    v.get("thumbnail_480_url", ""), "",
                    time.strftime("%Y-%m-%d", time.localtime(v["created_time"])) if v.get("created_time") else "")
             for v in j.get("list", [])]
+
+
+# ---------------- 专业广告案例与创意短片渠道（新片场 / 数英 / Stash & Motionographer / AOTW） ----------------
+_PRO_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+_PRO_TTL_FAST = 6 * 3600
+_PRO_TTL_CURATED = 24 * 3600
+_XPC_LOCK = threading.Lock()
+_xpc_last_ts = 0.0
+_DIG_LOCK = threading.Lock()
+_dig_last_ts = 0.0
+_digitaling_blocked_until = 0.0
+_WP_SEM = threading.Semaphore(3)
+_AOTW_SEM = threading.Semaphore(2)
+
+_PRO_GENERIC_WORD_RE = re.compile(
+    r"^(?:广告片?|商业广告|品牌广告|产品广告|宣传片|创意短片|短片|视频|创意|获奖案例|获奖|案例|实拍|拍摄|"
+    r"tvc|ad|ads|commercial|video|videos|film)$",
+    re.I,
+)
+_PRO_STRIP_SUFFIX_RE = re.compile(
+    r"(商业广告|品牌广告|产品广告|广告片|广告|宣传片|创意短片|短片|视频|获奖案例|TVC|tvc)(?=$|\s)",
+)
+
+
+def _pro_cache_dir():
+    return config.RUNS_DIR / "_pro_cache"
+
+
+def _pro_cache_get(ns: str, key: str, ttl: int):
+    if _cache_bypassed():
+        return None
+    fp = _pro_cache_dir() / f"{ns}_{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
+    try:
+        d = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if time.time() - d.get("t", 0) > ttl or "v" not in d:
+        return None
+    val = d["v"]
+    if isinstance(val, list):
+        return [dict(x) if isinstance(x, dict) else x for x in val]
+    if isinstance(val, dict):
+        return dict(val)
+    return val
+
+
+def _pro_cache_put(ns: str, key: str, value) -> None:
+    try:
+        cdir = _pro_cache_dir()
+        cdir.mkdir(parents=True, exist_ok=True)
+        fp = cdir / f"{ns}_{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
+        stored = [dict(x) if isinstance(x, dict) else x for x in value] if isinstance(value, list) else value
+        tmp = fp.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"t": time.time(), "v": stored}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(fp)
+    except OSError:
+        pass
+
+
+def _norm_https(url: str | None) -> str:
+    u = (url or "").strip()
+    if u.startswith("//") and not u.startswith("///"):
+        return "https:" + u
+    if u.startswith("http://") and any(d in u for d in ("xpccdn.com", "xinpianchang.com", "digitaling.com", "vimeocdn.com")):
+        return "https://" + u[7:]
+    return u
+
+
+def _polite_wait(host: str) -> None:
+    """对新片场与数英实施站点级最小请求间隔，防止并发突发请求触发空壳页或 WAF 403。"""
+    global _xpc_last_ts, _dig_last_ts
+    if "xinpianchang.com" in host and "mod-api" not in host:
+        with _XPC_LOCK:
+            gap = 0.85 - (time.time() - _xpc_last_ts)
+            if gap > 0:
+                time.sleep(gap)
+            _xpc_last_ts = time.time()
+    elif "digitaling.com" in host:
+        with _DIG_LOCK:
+            gap = 1.2 - (time.time() - _dig_last_ts)
+            if gap > 0:
+                time.sleep(gap)
+            _dig_last_ts = time.time()
+
+
+def _stateless_get(url: str, params: dict | None = None, timeout: float = 12.0,
+                   max_bytes: int = 3 * 1024 * 1024) -> str:
+    """无状态安全礼貌拉取（不累积跨页追踪 Cookie），统一委托 security.safe_get 逐跳执行公网 DNS 与对端套接口 IP 核验。"""
+    from . import security
+    req = requests.PreparedRequest()
+    req.prepare_url(url, params)
+    cur = req.url or url
+    headers = {"User-Agent": _PRO_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    _polite_wait(urllib.parse.urlparse(cur).netloc.lower())
+    final_url, status, _, body = security.safe_get(
+        cur, headers=headers, timeout=timeout, max_redirects=4, max_bytes=max_bytes,
+    )
+    if status >= 400:
+        resp = requests.Response()
+        resp.status_code = status
+        resp.url = final_url
+        raise requests.HTTPError(f"HTTP {status} for {urllib.parse.urlparse(final_url).netloc}", response=resp)
+    return body.decode("utf-8", errors="replace")
+
+
+def parse_xinpianchang_ssr(raw_html: str, limit: int = 8) -> list[dict]:
+    """解析新片场 /search Next.js RSC 流，兼容不同字段顺序并归一化封面与毫秒时长。"""
+    unesc = raw_html.replace('\\"', '"').replace("\\/", "/")
+    out, seen = [], set()
+    for aid in dict.fromkeys(re.findall(r'/a(\d{6,12})(?=["\'/?#<\s])', unesc)):
+        if aid in seen:
+            continue
+        pos = unesc.find(f'"id":{aid}')
+        if pos < 0:
+            pos = unesc.find(f"/a{aid}")
+        if pos < 0:
+            continue
+        chunk = unesc[max(0, pos - 350):min(len(unesc), pos + 1400)]
+        t_m = re.search(r'"title"\s*:\s*"([^"]{2,140})"', chunk) or re.search(r'alt="([^"]{2,140})"', chunk)
+        if not t_m:
+            continue
+        title = re.sub(r"<[^>]+>", "", html.unescape(t_m.group(1))).strip()
+        if not title or title in ("新片场", "作品", "发现"):
+            continue
+        cov_m = (
+            re.search(r'"cover"\s*:\s*"((?:https?:)?//[^"]+)"', chunk)
+            or re.search(r'src="((?:https?:)?//(?:oss-xpc|cs\.xinpianchang\.com)[^"]+)"', chunk)
+        )
+        dur_m = re.search(r'"duration"\s*:\s*(\d+)', chunk)
+        view_m = re.search(r'"count_view"\s*:\s*(\d+)', chunk) or re.search(r'"play_count"\s*:\s*(\d+)', chunk)
+        user_m = re.search(r'"username"\s*:\s*"([^"]{1,50})"', chunk)
+        pub_m = re.search(r'"publish_time"\s*:\s*(\d{9,13})', chunk)
+
+        dur = int(dur_m.group(1)) if dur_m else None
+        if dur and dur > 7200:
+            dur //= 1000
+        views = int(view_m.group(1)) if view_m else None
+        published = ""
+        if pub_m:
+            ts = int(pub_m.group(1))
+            if ts > 10_000_000_000:
+                ts //= 1000
+            published = time.strftime("%Y-%m-%d", time.localtime(ts))
+
+        seen.add(aid)
+        out.append(_video(
+            "新片场", f"a{aid}", f"https://www.xinpianchang.com/a{aid}",
+            title, user_m.group(1) if user_m else "新片场创作人",
+            dur, views, _norm_https(cov_m.group(1) if cov_m else ""),
+            "新片场商业短片/创作人作品", published,
+        ))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def search_xinpianchang(query: str, limit: int = 8) -> list[dict]:
+    """新片场公开 SSR 检索：直接解析 /search 作品列表，替代原 0 召回的必应站内代搜。"""
+    kw = re.sub(r"\s+", " ", (query or "").strip())
+    if not kw:
+        return []
+    cached = _pro_cache_get("xpc", kw, ttl=_PRO_TTL_FAST)
+    if cached is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = "xpc_ssr"
+        return cached[:limit]
+    raw_html = _stateless_get("https://www.xinpianchang.com/search", params={"kw": kw}, timeout=12)
+    items = parse_xinpianchang_ssr(raw_html, limit=max(limit, 12))
+    _pro_cache_put("xpc", kw, items)
+    _CALL_META.backend = "xpc_ssr"
+    return [dict(x) for x in items[:limit]]
+
+
+def resolve_xinpianchang_mp4(url: str, max_height: int = 720) -> dict:
+    """从新片场公开作品页提取播放器 vid/appKey 并获取免登录 720p/360p MP4 直链。
+    严格遵守平台权限边界：仅使用公开 progressive 非空直链，不绕过 1080p/4K 登录门禁。"""
+    u = canonical(url)
+    m = re.fullmatch(r"https://www\.xinpianchang\.com/a(\d+)", u or "")
+    if not m:
+        return {"ok": False, "error": "不是有效的新片场作品页地址"}
+    ck = f"{m.group(1)}|{max_height}"
+    cached = _pro_cache_get("xpc_mp4", ck, ttl=1800)
+    if isinstance(cached, dict) and cached.get("ok") and cached.get("src"):
+        return cached
+    try:
+        page_html = _stateless_get(u, timeout=10)
+        unesc = page_html.replace('\\"', '"').replace("\\/", "/")
+        vids = re.findall(r'"vid"\s*:\s*"([A-Za-z0-9_-]{6,40})"', unesc)
+        keys = re.findall(r'"appKey"\s*:\s*"([A-Za-z0-9_-]{8,40})"', unesc)
+        if not vids or not keys:
+            return {"ok": False, "error": "页面未公开播放器凭证（可能需登录或仅图文作品）"}
+        media_txt = _stateless_get(
+            f"https://mod-api.xinpianchang.com/mod/api/v2/media/{vids[0]}",
+            params={"appKey": keys[0]}, timeout=8, max_bytes=512 * 1024,
+        )
+        from . import security
+        data = (json.loads(media_txt).get("data") or {})
+        prog = ((data.get("resource") or {}).get("progressive")) or []
+        playable = []
+        for item in prog:
+            mp4_url = _norm_https(item.get("url"))
+            if not mp4_url or not mp4_url.startswith(("https://", "http://")):
+                continue  # 1080p/4K 在免登态下 url 为空，直接跳过
+            mp4_host = (urllib.parse.urlparse(mp4_url).hostname or "").lower().rstrip(".")
+            if not (mp4_host == "xinpianchang.com" or mp4_host.endswith((".xinpianchang.com", ".xpccdn.com"))):
+                continue
+            try:
+                security.check_public_url(mp4_url)
+            except security.UnsafeURL:
+                continue
+            playable.append({
+                "url": mp4_url,
+                "height": int(item.get("height") or 0),
+                "width": int(item.get("width") or 0),
+                "profile": item.get("profile") or "",
+            })
+        if not playable:
+            return {"ok": False, "error": "该作品未开放免登预览流"}
+        under_cap = [x for x in playable if 0 < x["height"] <= max_height]
+        chosen = (max(under_cap, key=lambda x: x["height"])
+                  if under_cap else min(playable, key=lambda x: x["height"] or 9999))
+        dur = data.get("duration")
+        if isinstance(dur, int) and dur > 7200:
+            dur //= 1000
+        res = {
+            "ok": True,
+            "src": chosen["url"],
+            "height": chosen["height"],
+            "width": chosen["width"],
+            "profile": chosen["profile"],
+            "duration": dur,
+        }
+        _pro_cache_put("xpc_mp4", ck, res)
+        return dict(res)
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+def _digitaling_tokens(query: str) -> list[str]:
+    """数英 /search/projects 对多词空格整串子串匹配极易返回 0 条；剥离广告泛词后提取最多 2 个核心词。"""
+    cleaned = _PRO_STRIP_SUFFIX_RE.sub(" ", (query or "").strip())
+    raw_tokens = [w.strip() for w in re.split(r"[\s/|+、，,]+", cleaned) if w.strip()]
+    core = [w for w in raw_tokens if not _PRO_GENERIC_WORD_RE.fullmatch(w) and len(w) >= 2]
+    if not core:
+        fallback = [w.strip() for w in re.split(r"[\s/|+、，,]+", (query or "").strip())
+                    if w.strip() and not _PRO_GENERIC_WORD_RE.fullmatch(w)]
+        core = fallback or ([query.strip()] if (query or "").strip() else [])
+    return list(dict.fromkeys(core))[:2]
+
+
+def search_digitaling(query: str, limit: int = 8) -> list[dict]:
+    """数英：国内品牌营销与 TVC 案例库。按核心词检索、补齐 https 封面、优先含视频案例，带 403/429 冷却保护。"""
+    global _digitaling_blocked_until
+    tokens = _digitaling_tokens(query)
+    if not tokens:
+        return []
+    ck = "|".join(tokens)
+    cached = _pro_cache_get("dig2", ck, ttl=_PRO_TTL_CURATED)
+    if cached is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = "digitaling_v2"
+        return cached[:limit]
+    if time.time() < _digitaling_blocked_until:
+        raise RuntimeError("数英网触发访问频控冷却中，已暂缓请求")
+
+    pat = (r'<a href="(https://www\.digitaling\.com/projects/(\d+)\.html)"[^>]*class="thumb[^"]*">'
+           r'\s*<img src="([^"]*)" alt="([^"]*)"')
+    out, seen = [], set()
+    for tok in tokens:
+        try:
+            t = _stateless_get("https://www.digitaling.com/search/projects", params={"kw": tok}, timeout=15)
+        except requests.HTTPError as e:
+            sc = getattr(e.response, "status_code", None)
+            if sc in (403, 429):
+                _digitaling_blocked_until = time.time() + 600
+                raise
+            if out:
+                break
+            raise
+        except Exception:
+            if out:
+                break
+            raise
+        matches = list(re.finditer(pat, t))
+        for idx, m in enumerate(matches):
+            url, pid, img, title = m.groups()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            end_bound = min(m.end() + 320, matches[idx + 1].start() if idx + 1 < len(matches) else len(t))
+            has_video = "gicon_video" in t[m.end():end_bound]
+            out.append(_video(
+                "数英", pid, url,
+                re.sub(r"<[^>]+>", "", html.unescape(title)).strip(), "",
+                None, None, _norm_https(img),
+                "含视频" if has_video else "图文案例",
+            ))
+    out.sort(key=lambda v: v["description"] != "含视频")
+    _pro_cache_put("dig2", ck, out[:20])
+    _CALL_META.backend = "digitaling_v2"
+    return [dict(x) for x in out[:limit]]
+
+
+def _vimeo_oembed(vimeo_id: str) -> dict | None:
+    cached = _pro_cache_get("voe", vimeo_id, ttl=_PRO_TTL_CURATED)
+    if cached is not None:
+        return cached or None
+    try:
+        txt = _stateless_get(
+            "https://vimeo.com/api/oembed.json",
+            params={"url": f"https://vimeo.com/{vimeo_id}"},
+            timeout=6, max_bytes=256 * 1024,
+        )
+        j = json.loads(txt)
+        if not j.get("title"):
+            _pro_cache_put("voe", vimeo_id, {})
+            return None
+        info = {
+            "title": j.get("title"),
+            "author_name": j.get("author_name") or "",
+            "duration": j.get("duration"),
+            "thumbnail_url": _norm_https(j.get("thumbnail_url")),
+        }
+        _pro_cache_put("voe", vimeo_id, info)
+        return info
+    except Exception:
+        return None
+
+
+def parse_wp_curated_posts(posts: list[dict], site_label: str, enrich_vimeo: bool = True) -> list[dict]:
+    """从 Stash Media / Motionographer 的 WordPress REST 文章中提取内嵌 Vimeo / YouTube 短片。"""
+    out, seen = [], set()
+    for p in posts:
+        content = (p.get("content") or {}).get("rendered") or ""
+        post_title = html.unescape(re.sub(r"<[^>]+>", "", (p.get("title") or {}).get("rendered") or "")).strip()
+        excerpt = html.unescape(re.sub(r"<[^>]+>", "", (p.get("excerpt") or {}).get("rendered") or "")).strip()[:200]
+        pub_date = (p.get("date") or "")[:10]
+        imgs = re.findall(r'<img[^>]+src="([^"]+)"', content)
+        fallback_img = _norm_https(imgs[0].replace("&#038;", "&")) if imgs else ""
+
+        vimeos = list(dict.fromkeys(re.findall(r'(?:player\.)?vimeo\.com/(?:video/)?(\d{7,11})', content)))
+        yts = list(dict.fromkeys(re.findall(r'(?:youtube\.com/(?:watch\?v=|embed/)|youtu\.be/)([\w-]{11})', content)))
+
+        for vid in vimeos[:2]:
+            u = f"https://vimeo.com/{vid}"
+            if u in seen:
+                continue
+            seen.add(u)
+            oe = _vimeo_oembed(vid) if enrich_vimeo else None
+            if enrich_vimeo and oe is None:
+                continue  # 私密或已删除视频不入候选池
+            out.append(_video(
+                "Vimeo", vid, u,
+                (oe.get("title") if oe else None) or post_title,
+                (oe.get("author_name") if oe else None) or site_label,
+                oe.get("duration") if oe else None,
+                None,
+                (oe.get("thumbnail_url") if oe else None) or fallback_img,
+                f"[{site_label} 精选] {post_title} — {excerpt}".strip(" —"),
+                pub_date,
+            ))
+        for yid in yts[:2]:
+            if yid in _YT_EMBED_RESERVED:
+                continue
+            u = f"https://www.youtube.com/watch?v={yid}"
+            if u in seen:
+                continue
+            seen.add(u)
+            out.append(_video(
+                "YouTube", yid, u,
+                post_title, site_label, None, None,
+                f"https://i.ytimg.com/vi/{yid}/hqdefault.jpg",
+                f"[{site_label} 精选] {excerpt}".strip(),
+                pub_date,
+            ))
+    return out
+
+
+def _stash_motion_kw(raw_kw: str) -> str:
+    """将冗长英文拆词收敛为适合 Stash / Motionographer WP 全文检索的核心词，避免泛词导致 0 命中。"""
+    cleaned = re.sub(
+        r"\b(?:ads?|commercials?|tvc|videos?|spots?|films?|product|brand|official|"
+        r"high[-\s]speed|freeze[-\s]dried|instant|specialty)\b",
+        " ", raw_kw, flags=re.I,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned if len(cleaned) >= 2 else raw_kw
+
+
+def search_stash_motion(query: str, limit: int = 8) -> list[dict]:
+    """Stash Media + Motionographer 策展库：公开 WP REST API 提取全球商业视效/品牌短片并富化 Vimeo 元数据。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    raw_kw = re.sub(r"\s+", " ", (query or "").strip())
+    if not raw_kw:
+        return []
+    kw = _stash_motion_kw(raw_kw)
+
+    cached = _pro_cache_get("stash_motion", kw, ttl=_PRO_TTL_CURATED)
+    if cached is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = "wp_oembed"
+        return cached[:limit]
+
+    sites = (
+        ("Stash Media", "https://www.stashmedia.tv/wp-json/wp/v2/posts"),
+        ("Motionographer", "https://motionographer.com/wp-json/wp/v2/posts"),
+    )
+
+    def run_once(q_str: str) -> tuple[list[dict], Exception | None]:
+        items, seen_u = [], set()
+        err: Exception | None = None
+
+        def fetch_site(label: str, ep: str) -> list[dict]:
+            with _WP_SEM:
+                txt = _stateless_get(ep, params={"search": q_str, "per_page": 5}, timeout=10)
+            return parse_wp_curated_posts(json.loads(txt), label, enrich_vimeo=True)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = {pool.submit(fetch_site, lbl, ep): lbl for lbl, ep in sites}
+            for fut in as_completed(futs):
+                try:
+                    for v in fut.result():
+                        cu = canonical(v["url"])
+                        if cu not in seen_u:
+                            seen_u.add(cu)
+                            items.append(v)
+                except Exception as e:
+                    err = e
+        return items, err
+
+    out, last_err = run_once(kw)
+    # 若多词小写品类短语（无大写专有品牌词）因修饰词过严返回 0 条，退回首个核心品类词补查一次
+    words = kw.split()
+    if not out and last_err is None and len(words) >= 2 and kw == kw.lower() and len(words[0]) >= 4:
+        out, last_err = run_once(words[0])
+    if not out and last_err is not None:
+        raise last_err
+    _pro_cache_put("stash_motion", kw, out[:16])
+    _CALL_META.backend = "wp_oembed"
+    return [dict(x) for x in out[:limit]]
+
+
+def parse_aotw_campaign_detail(campaign_url: str, raw_html: str) -> dict | None:
+    """解析 Ads of the World 公开战役详情页，仅提取含内嵌 YouTube / Vimeo 的视频广告案例。"""
+    t_m = re.search(r"<title>(.*?)</title>", raw_html, re.S)
+    title = html.unescape(t_m.group(1).split("•")[0].strip()) if t_m else ""
+    og_img = re.search(r'property="og:image"\s+content="([^"]+)"', raw_html)
+    og_desc = re.search(r'property="og:description"\s+content="([^"]+)"', raw_html)
+    agency_m = re.search(r'href="/agencies/[^"]+"[^>]*>([^<]{2,60})<', raw_html)
+
+    vimeos = list(dict.fromkeys(re.findall(r'(?:player\.)?vimeo\.com/(?:video/)?(\d{7,11})', raw_html)))
+    yts = [y for y in dict.fromkeys(re.findall(r'(?:youtube\.com/(?:watch\?v=|embed/)|youtu\.be/)([\w-]{11})', raw_html))
+           if y not in _YT_EMBED_RESERVED]
+    if not vimeos and not yts:
+        return None  # 纯平面/海报案例不混入视频推荐池
+
+    channel = html.unescape(agency_m.group(1).strip()) if agency_m else "Ads of the World"
+    desc = html.unescape(og_desc.group(1).strip())[:200] if og_desc else "Ads of the World 全球广告案例"
+    if yts:
+        yid = yts[0]
+        return _video(
+            "Ads of the World", yid, f"https://www.youtube.com/watch?v={yid}",
+            title or yid, channel, None, None,
+            _norm_https(og_img.group(1)) if og_img else f"https://i.ytimg.com/vi/{yid}/hqdefault.jpg",
+            f"{desc}（案例页：{campaign_url}）",
+        )
+    vid = vimeos[0]
+    oe = _vimeo_oembed(vid)
+    if oe is None:
+        return None
+    return _video(
+        "Ads of the World", vid, f"https://vimeo.com/{vid}",
+        title or oe.get("title") or vid,
+        channel or oe.get("author_name") or "Ads of the World",
+        oe.get("duration"), None,
+        oe.get("thumbnail_url") or (_norm_https(og_img.group(1)) if og_img else ""),
+        f"{desc}（案例页：{campaign_url}）",
+    )
+
+
+def search_adsoftheworld(query: str, limit: int = 6) -> list[dict]:
+    """Ads of the World 公开战役库直连检索（替代原 0 召回的必应代搜，默认关闭供按需启用）。"""
+    from concurrent.futures import ThreadPoolExecutor
+    kw = re.sub(r"\b(?:ad|ads|commercial|tvc|video|videos)\b", " ", (query or ""), flags=re.I)
+    kw = re.sub(r"\s+", " ", kw).strip() or (query or "").strip()
+    if not kw:
+        return []
+    cached = _pro_cache_get("aotw2", kw, ttl=_PRO_TTL_CURATED)
+    if cached is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = "aotw_direct"
+        return cached[:limit]
+
+    with _AOTW_SEM:
+        listing = _stateless_get("https://www.adsoftheworld.com/campaigns", params={"search": kw}, timeout=12)
+    slugs = list(dict.fromkeys(re.findall(
+        r'href="((?:https://www\.adsoftheworld\.com)?/campaigns/[a-z0-9-]{5,120})"', listing
+    )))
+    urls = [
+        s if s.startswith("http") else f"https://www.adsoftheworld.com{s}"
+        for s in slugs
+        if not any(x in s for x in ("/campaigns/new", "/campaigns/popular", "/campaigns/highlighted"))
+    ][:min(max(limit, 4), 6)]
+
+    def fetch_one(u: str) -> dict | None:
+        try:
+            with _AOTW_SEM:
+                dt = _stateless_get(u, timeout=10)
+            return parse_aotw_campaign_detail(u, dt)
+        except Exception:
+            return None
+
+    out, seen = [], set()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for item in pool.map(fetch_one, urls):
+            if item and item["url"] not in seen:
+                seen.add(item["url"])
+                out.append(item)
+    _pro_cache_put("aotw2", kw, out)
+    _CALL_META.backend = "aotw_direct"
+    return [dict(x) for x in out[:limit]]
 
 
 # 借必应定向检索的站点：(站点域名, 关键词后缀, 必应站点)
@@ -1343,10 +1842,10 @@ SOURCES = {
     "web_intl": (search_web_intl, ("en",), "全网视频（海外）", "海外视频"),
     # 广告案例库
     "digitaling": (search_digitaling, ("zh",), "数英", "广告案例库"),
-    "xinpianchang": (_site("xinpianchang.com", ("新片场",)), ("zh",), "新片场", "广告案例库"),
+    "xinpianchang": (search_xinpianchang, ("zh",), "新片场", "广告案例库"),
+    "stash_motion": (search_stash_motion, ("en",), "Stash & Motionographer", "广告案例库"),
     "ispot": (_site("ispot.tv", ("ispot tv spot",), "www.bing.com"), ("en",), "iSpot.tv", "广告案例库"),
-    "adsoftheworld": (_site("adsoftheworld.com", ("ads of the world",), "www.bing.com"), ("en",),
-                      "Ads of the World", "广告案例库"),
+    "adsoftheworld": (search_adsoftheworld, ("en",), "Ads of the World", "广告案例库"),
     "adweek": (_site("adweek.com", ("adweek video", "adweek"), "www.bing.com"), ("en",), "Adweek", "广告案例库"),
     "culturepub": (_site("culturepub.fr", ("culturepub",), "www.bing.com"), ("en",), "CulturePub", "广告案例库"),
     # 投放侧广告库：看竞品正在投什么

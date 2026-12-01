@@ -11,9 +11,10 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import config
-from .searchers import UA, canonical
+from .searchers import UA, _PRO_UA, canonical, resolve_xinpianchang_mp4
 
 TIMEOUT = 180  # 单条视频最长下载时间（秒）
 _TRANSIENT = ("No video formats found", "KeyError", "HTTP Error 412", "HTTP Error 429")
@@ -122,6 +123,24 @@ def download(videos: list[dict], out_dir: Path, max_height: int = 720,
             if on_progress:
                 on_progress(f"命中下载缓存，直接复用：{v.get('title','')[:40]}")
             continue
+        cu = canonical(v["url"])
+        target_url = v["url"]
+        extra_headers: list[str] = []
+        if cu.startswith("https://www.xinpianchang.com/a"):
+            xpc = resolve_xinpianchang_mp4(cu, max_height=max_height)
+            if not xpc.get("ok") or not xpc.get("src"):
+                results.append(_fail(v, xpc.get("error") or "新片场视频流解析失败"))
+                continue
+            target_url = xpc["src"]
+            extra_headers.append("Referer:https://www.xinpianchang.com/")
+        elif cu.startswith("https://www.digitaling.com/projects/"):
+            from . import player as _pl
+            found = _pl._page_embed(cu)
+            if not found or not found.get("src"):
+                results.append(_fail(v, "该数英案例未包含可下载的独立视频源，请打开原链接观看"))
+                continue
+            target_url = canonical(found["src"])
+
         stem = f"{v.get('platform','')}_{_safe(str(v.get('id','') or ''), 40)}_{_safe(v.get('title',''))}"
         cmd = [
             sys.executable, "-m", "refsearch._ytdlp_safe", "--quiet", "--no-warnings", "--no-playlist",
@@ -135,9 +154,14 @@ def download(videos: list[dict], out_dir: Path, max_height: int = 720,
         ]
         if config.ffmpeg_path():
             cmd += ["--ffmpeg-location", config.ffmpeg_path()]
-        # 平台名 → 出口配置里的平台键：Google 透明度返回的是 YouTube 链接，所以走 youtube 出口
+        # 平台名 → 出口配置里的平台键：Google 透明度 / AOTW 返回的是 YouTube 链接时按精确主机名走 youtube 出口
         # 条目带了 region 就用该地区出口（/discover 多地检索的结果），否则按平台默认出口
-        _key = _PLATFORM_PROXY_KEY.get(v.get("platform"))
+        t_host = (urlparse(target_url).hostname or "").lower().rstrip(".")
+        is_yt = any(t_host == d or t_host.endswith("." + d) for d in ("youtube.com", "youtu.be"))
+        is_bili = t_host == "bilibili.com" or t_host.endswith(".bilibili.com")
+        _key = _PLATFORM_PROXY_KEY.get(v.get("platform")) or (
+            "youtube" if is_yt else "bilibili" if is_bili else None
+        )
         if v.get("region"):
             _proxy = config.region_proxy(v["region"], _key or "tiktok", download=True)
         else:
@@ -147,14 +171,18 @@ def download(videos: list[dict], out_dir: Path, max_height: int = 720,
         if v.get("platform") == "TikTok":
             # TikTok 页面和 CDN 对非浏览器 UA 返回 403 / 异常响应
             cmd += ["--user-agent", UA]
-        if v.get("platform") == "Bilibili":
+        elif cu.startswith("https://www.xinpianchang.com/a"):
+            cmd += ["--user-agent", _PRO_UA]
+        if v.get("platform") == "Bilibili" or is_bili:
             cmd += ["--add-header", "Referer:https://www.bilibili.com/"]
+        for hdr in extra_headers:
+            cmd += ["--add-header", hdr]
         if v.get("platform") == "抖音":
             if not Path(config.DOUYIN_COOKIES_FILE).exists():
                 results.append(_fail(v, f"抖音下载需要 cookies：{config.DOUYIN_COOKIES_FILE}"))
                 continue
             cmd += ["--cookies", config.DOUYIN_COOKIES_FILE]
-        cmd.append(v["url"])
+        cmd.append(target_url)
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
             # B 站短时间请求多了会临时不给播放地址（No video formats / KeyError），稍等重试一次

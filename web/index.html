@@ -354,8 +354,8 @@ function saveDraft() {
                   filters: document.querySelector("#ftypes .tchip") ? formFilters() : draft.filters,
                   min_score: $("#minscore").value, depth: $("#depth").value, target_count: $("#tcount").value,
                   dlmode: $("#dlmode").value, dltop: $("#dltop").value};
-    // 只有服务端返回了带 default 字段的新版 /api/sources 后才写 sources_v: 2，避免缓存旧列表导致旧草稿迁移失效
-    if (SOURCES_READY) next.sources_v = 2;
+    // 只有服务端返回了带 default 字段的新版 /api/sources 后才将旧草稿（含 sources_v: 2）升级写为 3，避免缓存旧列表导致旧草稿迁移失效
+    if (SOURCES_READY) next.sources_v = 3;
     else if (draft.sources_v) next.sources_v = draft.sources_v;
     draft = next;
     try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draft)); } catch (e) {}
@@ -422,10 +422,10 @@ function renderSources(list) {
   const defaultSet = new Set(list.filter(s => s.default !== false).map(s => s.key));
   let initialSet = null;
   if (Array.isArray(draft.sources)) {
-    if (draft.sources_v === 2 || !hasMeta) {
+    if (draft.sources_v === 3 || !hasMeta) {
       initialSet = new Set(draft.sources);
     } else {
-      // 旧草稿剔除式迁移：只剔除此前后端静默丢弃的非默认渠道（gads / 无 Token 的 meta_ads），保留用户原有取消勾选偏好
+      // 旧草稿剔除式迁移：只剔除已下调为非默认的零召回/高耗时/按需渠道，保留用户原有取消勾选偏好，不强行塞入按需渠道
       const migrated = draft.sources.filter(k => defaultSet.has(k));
       initialSet = migrated.length ? new Set(migrated) : defaultSet;
     }
@@ -436,9 +436,17 @@ function renderSources(list) {
   list.forEach(s => (groups[s.group] = groups[s.group] || []).push(s));
   $("#sources").innerHTML = Object.entries(groups).map(([g, items]) =>
     `<div class="srcgrp"><b>${esc(g)}</b>${items.map(s => {
-      const slow = s.slow || s.default === false;
-      const tip = slow ? ' title="需额外出口且单次耗时较长，默认不勾选"' : "";
-      const tag = slow ? ' <small style="color:var(--muted)">(慢)</small>' : "";
+      let tip = "", tag = "";
+      if (s.default === false && s.slow) {
+        tip = ' title="需额外出口且单次耗时较长，默认不勾选"';
+        tag = ' <small style="color:var(--muted)">(慢)</small>';
+      } else if (s.default === false) {
+        tip = ' title="非默认渠道，按需手动勾选"';
+        tag = ' <small style="color:var(--muted)">(按需)</small>';
+      } else if (s.slow) {
+        tip = ' title="限频保护渠道：独立单线程顺序检索并自动熔断保护"';
+        tag = ' <small style="color:var(--muted)">(限频)</small>';
+      }
       return `<label${tip}><input type="checkbox" class="pf" value="${esc(s.key)}" ${initialSet.has(s.key) ? "checked" : ""}> ${esc(s.name)}${tag}</label>`;
     }).join("")}</div>`).join("");
   SOURCES = list;
@@ -468,9 +476,11 @@ function updEstimate() {
   const rank = dims * Math.ceil(Math.min(250, Math.max(d.cand, perDim * 3)) / 25);
   const slowPicked = chosen.filter(s => s.slow || s.default === false);
   const slowSet = new Set(slowPicked.map(s => s.key));
-  const slowExtra = (slowSet.has("meta_ads") ? 200 : 0) + (slowSet.has("gads") ? 45 : 0);
+  const heavySlow = slowSet.has("meta_ads") || slowSet.has("gads");
+  const slowExtra = (slowSet.has("meta_ads") ? 200 : 0) + (slowSet.has("gads") ? 45 : 0)
+                  + (slowSet.has("digitaling") ? 4 : 0) + (slowSet.has("xinpianchang") ? 5 : 0);
   const sec = 30 + searches * 0.6 + rank * 3 + slowExtra;
-  const slowNote = slowPicked.length ? " · 含慢速广告库渠道，耗时明显增加" : "";
+  const slowNote = heavySlow ? " · 含慢速广告库渠道，耗时明显增加" : "";
   $("#est").textContent = langs ? `预计约 ${searches} 次检索 · ${sec < 90 ? "1~2" : sec < 200 ? "2~4" : sec < 400 ? "4~7" : "7~12"} 分钟${slowNote}` : "";
 }
 

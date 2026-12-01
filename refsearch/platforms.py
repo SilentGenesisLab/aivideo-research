@@ -40,7 +40,10 @@ PLATFORMS = [
      "url": lambda q: f"https://www.bing.com/search?q=site%3Aadquan.com+{quote_plus(q)}"},
     {"name": "Ads of the World", "fetch": SOURCES["adsoftheworld"][0], "kind": "creative", "lang": "en",
      "learn": "全球广告案例库，按品类看国外同类片怎么拍",
-     "url": lambda q: f"https://www.bing.com/search?q=site%3Aadsoftheworld.com+{quote_plus(q)}"},
+     "url": lambda q: f"https://www.adsoftheworld.com/campaigns?search={quote_plus(q)}"},
+    {"name": "Stash & Motionographer", "fetch": SOURCES["stash_motion"][0], "kind": "creative", "lang": "en",
+     "learn": "全球商业视效、三维产品片与动态设计策展社区，看高端镜头与质感表达",
+     "url": lambda q: f"https://www.stashmedia.tv/?s={quote_plus(q)}"},
     {"name": "戛纳狮子奖 / 获奖作品", "fetch": _cannes, "kind": "creative", "lang": "en",
      "learn": "行业顶级创意标杆，看创意高度与叙事手法",
      "url": lambda q: ("https://www.bing.com/videos/search?q="
@@ -82,8 +85,8 @@ PLATFORMS = [
     {"name": "Pinterest", "kind": "visual", "lang": "en",
      "learn": "做情绪板：色调、光影、产品摆拍",
      "url": lambda q: f"https://www.pinterest.com/search/pins/?q={quote_plus(q)}"},
-    {"name": "花瓣", "fetch": _huaban, "kind": "visual", "lang": "zh",
-     "learn": "中文情绪板与视觉参考",
+    {"name": "花瓣", "kind": "visual", "lang": "zh",
+     "learn": "中文情绪板与视觉参考（花瓣公开搜索接口已关闭，跳转官方搜索页浏览）",
      "url": lambda q: f"https://huaban.com/search?q={quote(q)}"},
 ]
 

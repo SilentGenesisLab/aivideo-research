@@ -1,6 +1,6 @@
 # 视频参考检索与推荐能力线 Roadmap
 
-> 最后更新：2026-11-28 ｜ 当前版本状态：**Phase 2B.1 内部灰度安全放行修复已完成**；三项灰度安全阻碍已全链路收口并通过回归验证，推荐策略与评测体系保持冻结，完成生产环境密钥轮换与反代配置核查后即可开放内部灰度，同步等待 Gemini 专项实验结果（暂不具备面向外部客户的正式上线条件）。
+> 最后更新：2026-11-30 ｜ 当前版本状态：**Phase 3A 专业广告与创意素材渠道正式接入及独立验收收敛已完成（独立分支 `feat/pro-supply-channels`）**；新片场已作为唯一新增默认开启专业源并入独立单线程限频队列（单轮最多 6 词）及预览/下载/缓存/遥测闭环，`digitaling`、`stash_motion`、`adsoftheworld` 与历史零召回渠道统一设为 `default=False` 按需启用且严守硬时长约束（阻断 `duration=None` 穿透）；缩略图审美门禁保持独立原型等待多模态创意指纹实验结论统一合流。
 
 ---
 
@@ -49,6 +49,18 @@
   - 仅采信本机回环反代透传的客户端 IP 以防伪造请求头绕过登录限流，并在 HTTPS 反代下启用 `Secure + HttpOnly` 会话 Cookie。
 - **安全与业务回归验证**：新增 [test_phase2b1_security.py](tests/test_phase2b1_security.py) 全链路攻防测试，全库 **88 项 `unittest`**、[selftest.py](tests/selftest.py) **51 项离线自检**、[api_test.py](tests/api_test.py) **9 项离线安全工具校验**及前端脚本语法检查全部通过。
 
+### 6. Phase 3A：专业广告与创意素材渠道正式接入与独立验收收敛（当前分支）
+- **高价值专业素材源并网与分层启用策略（[searchers.py](refsearch/searchers.py)、[pipeline.py](refsearch/pipeline.py)、[filters.py](refsearch/filters.py)）**：
+  - **`xinpianchang`（新片场，默认启用・独立单线程限频池）**：替换原 0 召回 `_bing_site`，解析公开 `/search` SSR 列表（99% 时长覆盖），纳入 `SLOW_SOURCES` 独立单线程限频队列并限制单轮最多 `6` 个去重词（优先覆盖全部维度首词，消除 `0.85s` 礼貌锁占满 12 线程主快池风险）；经公开 `mod-api` 解析免登 `720p/360p` MP4 直链（入缓存前强校验 `xpccdn.com`/`xinpianchang.com` 后缀与公网 IP，跳过 `1080p/4K` 空地址），统一经服务端安全中转与下载索引闭环；
+  - **`digitaling` / `stash_motion` / `adsoftheworld`（按需启用 `default=False`）与历史零召回渠道兼容降级**：保留数英核心词拆分 + 单线程 3 词上限 + 600s `403/429` 冷却、Stash/Motionographer WP REST + Vimeo `oEmbed` 富化、AOTW 公开战役直连提取，与 `tencent/iqiyi/ispot/adweek/culturepub` 一并置于 `NON_DEFAULT_SOURCES`（19 个键名 100% 向后兼容，前端旧草稿纯剔除式迁移不强塞按需源）；移除 [platforms.py](refsearch/platforms.py) 失效花瓣直抓函数；
+  - **全渠道安全拉取与收窄范围的硬时长防穿透**：`_stateless_get` 与 `search_digitaling` 统一委托 `security.safe_get`（逐跳公网 DNS 与连接对端 IP 二次校验，绝不为兼容本机 Fake-IP 降低安全强度）；[downloader.py](refsearch/downloader.py) 改用精确主机名后缀匹配出口与 `Referer`，[server.py](server.py) `_DENIED_SIGNED_TOP` 补齐 `_pro_cache`；[filters.py](refsearch/filters.py) 将重排前 `duration=None` 拦截精准收窄至本轮专业渠道（`xinpianchang/digitaling/stash_motion/adsoftheworld`），同时维持 `Meta 广告库` / `Google广告透明度` 等既有渠道兼容（兼容放行的未知时长条目在硬时长约束下确定性封顶 `<=7` 分并强制标注「时长未知，需看片确认」，绝不视为已满足硬时长要求；全局未知时长治理留待主链路 P0 专项）。
+- **版权与访问授权边界**：
+  - 仅访问各平台免登录公开接口与公开页面，绝不绕过登录墙、付费墙、反爬验证码或抓取受限高码率流；
+  - 素材定位严格限定为**内部创意参考、拉片拆解与镜头/节奏复刻学习**，严禁将第三方商业成片画面、音频、商标或人物肖像直接裁剪拼接用于商业投放；
+  - 元数据缓存遵循 6h~24h TTL，预览/下载缓存受 `PLAY_CACHE_LIMIT_MB` 与 `DOWNLOAD_RETENTION_DAYS` 自动清理约束。
+- **多模态协同边界**：
+  - 缩略图多模态审美门禁保留在独立原型目录 `experiments/pro_supply_prototype_v1/`，暂不合入正式检索链路，等待 Agent D 的 Gemini 创意指纹实验结论后统一决策，同时保持统一 Video 字典与规范化 URL 契约 100% 兼容。
+
 ---
 
 ## 二、当前阶段状态与灰度部署前必办事项
@@ -67,7 +79,7 @@
 |---|---|---|---|
 | **K1** | **P0** | **纯元数据盲区（标题欺骗与画面硬植水印）** | 如上传者标题写“潘婷”实为“双黄连广告”（BC1），或画面内含工作室电话水印/卫视台标跑马灯（BC2/BC3/BC7）；不抽帧看画面在原理上无法根治，当前依赖界面“人工看片”提示与 `👎` 反馈兜底。 |
 | **K2** | **P1** | **推荐理由具体视听信息量不足，泛素材仍偶发高分** | 反幻觉约束消除了虚构，但在未接入画面核验前，镜头运动、布光、BGM 均需标注“需看片确认”，无法直接输出可复刻的分镜级参考点；部分无品牌空镜素材偶发混入。 |
-| **K3** | **P1** | **抖音免登限流与 7 个默认必应站内渠道零召回** | 在不调整认证与部署配置的前提下，抖音网页抓取零结果率波动较大；腾讯视频、爱奇艺、新片场、iSpot.tv、Ads of the World、Adweek、CulturePub 召回持续为 0（待生产环境观测确认后清理）。 |
+| **K3** | **P2** | **抖音免登波动、数英高频风控与非默认遗留渠道** | 抖音网页检索仍受免登波动影响；数英单 IP 高频突发易触发 10~15 分钟 `403`（已通过慢渠道单线程、3 词上限、1.2s 间隔与 600s 冷却收敛）；5 个仍走 `_bing_site` 的历史零召回渠道（`tencent/iqiyi/ispot/adweek/culturepub`）已移出默认集，保留显式键名兼容。 |
 | **K4** | **P2** | **跨平台改标题搬运与同 Campaign 多版本占位** | 当前保守去重仅合并“同标题主干 + 时长差 ≤2s”，跨站改标题的同一成片（如隅田川短片双席）或同系列多支贴片仍会同时入选。 |
 | **K5** | **P2** | **零容差硬时长边界的边缘误伤与单竞品集中** | 严格执行 Brief 时长上限（如 `≤60s`）会过滤 `61s` 的品牌官方 TVC（如徕芬 Swift 4）；竞品维度在头部强势品牌（如戴森）高分集中时，结果层品牌多样性仍有提升空间。 |
 | **K6** | **P2** | **外站原片下载受限与跨模块自动交付暂缓** | YouTube 原片下载易遇风控校验、Dailymotion 缺 `curl_cffi`、优酷部分视频限制播放；与下游拆解/复刻模块的标准 JSON 自动交付契约按计划暂缓，待与 CTO 对齐后推进。 |

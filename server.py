@@ -33,7 +33,7 @@ PUBLIC_PATHS = ("/api/health", "/developer", "/login", "/api/login", "/logout",
 _PROXY_HEADERS = ("x-forwarded-for", "x-real-ip", "x-forwarded-host", "x-forwarded-proto", "forwarded")
 _LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "localhost"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
-_DENIED_SIGNED_TOP = frozenset({"_secrets", "_uploads", "_tasks", "_yt_cache", "_eval", "_thumbs"})
+_DENIED_SIGNED_TOP = frozenset({"_secrets", "_uploads", "_tasks", "_yt_cache", "_pro_cache", "_eval", "_thumbs"})
 _ALLOWED_RUN_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".m4v"})
 
 
