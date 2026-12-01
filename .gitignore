@@ -4,10 +4,15 @@
 *.env
 *cookies*.txt
 secrets/
-# 运行产物
+# 运行产物与离线实验/复验归档
 .venv/
 runs/
+experiments/
+eval_baselines/
 __pycache__/
 *.pyc
+.pytest_cache/
+*.tmp
+.DS_Store
 server.log
 server.pid

@@ -33,7 +33,7 @@ def write_markdown(result: dict, path: Path) -> None:
           f"- 调性：{p.get('tone','')}",
           f"- 竞品：{'、'.join(p.get('competitors', []))}", ""]
     L += ["## 参考视频（按维度）", "",
-          "> 参考点由 AI 根据标题与元数据推断，请点开原片核实后再写入拆解表。", ""]
+          "> **内部灰度 · 候选池提示**：当前结果仅基于标题与简介等文本元数据筛选（未解析视频画面与音轨），可能存在标题货不对板或画面水印；拉片与复刻前**必须人工看片核实**。", ""]
     for g in result["groups"]:
         L += [f"### {g.get('name','')}", "", f"**参考什么**：{g.get('what_to_learn','')}", "",
               f"关键词：{' / '.join(g.get('queries_zh', []) + g.get('queries_en', []))}", ""]
@@ -44,7 +44,8 @@ def write_markdown(result: dict, path: Path) -> None:
         for v in g["videos"]:
             title = v["title"].replace("|", "/")
             ref = (v.get("reference") or "").replace("|", "/")
-            L.append(f"| {v.get('score','-')} | {filters.TYPE_NAMES.get(v.get('vtype'), '-')} | {v['platform']} | [{title}]({v['url']}) | "
+            sc = "降级" if v.get("rank_fallback") or v.get("score") is None else str(v["score"])
+            L.append(f"| {sc} | {filters.TYPE_NAMES.get(v.get('vtype'), '-')} | {v['platform']} | [{title}]({v['url']}) | "
                      f"{_dur(v.get('duration'))} | {_views(v.get('views'))} | {ref} |")
         L.append("")
     L += ["## 参考平台（需手动浏览）", "", "| 平台 | 类型 | 参考什么 | 直达搜索 |", "|---|---|---|---|"]

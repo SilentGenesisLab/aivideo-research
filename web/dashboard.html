@@ -53,6 +53,8 @@
   td .m { color:var(--muted); font-size:12px; }
   .pill { display:inline-block; font-size:12px; padding:0 8px; border-radius:10px; white-space:nowrap; background:var(--accent-soft); color:var(--accent); }
   .pill.done, .pill.ok { background:var(--ok-soft); color:var(--ok); } .pill.error, .pill.bad { background:var(--bad-soft); color:var(--bad); }
+  .pill.warn { background:#fef3c7; color:#b45309; }
+  @media (prefers-color-scheme: dark) { .pill.warn { background:#3a2a10; color:#fbbf24; } }
   .pill.queued { background:var(--bg); color:var(--muted); }
   /* 筛选 */
   .filters { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin-bottom:12px; }
@@ -92,7 +94,50 @@
   <!-- 概览 -->
   <section id="overview" class="hidden">
     <div class="kpis" id="kpis"></div>
-    <div class="card"><h3>近 30 天检索量</h3><div id="perday"></div></div>
+    <div class="card">
+      <div style="display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-bottom:10px">
+        <h3 style="margin:0;flex:1">检索链路观测与业务反馈闭环</h3>
+        <label class="note">统计窗口 <select id="hdays"><option value="7" selected>近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option></select></label>
+      </div>
+      <div class="kpis" id="hkpis" style="margin-bottom:12px"></div>
+      <div class="grid2">
+        <div class="card" style="background:var(--bg)">
+          <h3>转化漏斗（去重统计口径）</h3>
+          <div id="funnelbox"></div>
+          <div class="note" style="margin-top:8px">口径说明：会话漏斗按去重 <code>run_id</code> 统计（分母=周期内成功检索数）；视频漏斗按去重 <code>(run_id, url)</code> 统计（分母=同期保留视频总数）；误勾选后未下载即取消的条目自动剔除，重复点击预览/下载不重复计入分子。</div>
+        </div>
+        <div class="card" style="background:var(--bg)">
+          <h3>预览时长双口径与人工反馈</h3>
+          <div id="playbox"></div>
+          <div class="note" style="margin-top:8px">埋点含义区分：<b>窗口可见停留时长</b>统计预览弹窗处于前台标签页的停留时间（切后台暂停）；<b>实际播放时长</b>仅统计 HTML5 <code>&lt;video&gt;</code>（本地已下载/直链/中转缓存）真实播放推进秒数，第三方跨域 <code>&lt;iframe&gt;</code> 内嵌与外链打开严格记为未测得，绝不混同。</div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div style="display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-bottom:10px">
+        <h3 style="margin:0;flex:1">异步多模态视频理解与创意指纹遥测</h3>
+        <span class="note" id="vimodebadge"></span>
+      </div>
+      <div class="kpis" id="vikpis" style="margin-bottom:12px"></div>
+      <div class="grid2">
+        <div class="card" style="background:var(--bg)">
+          <h3>按输入形态耗时与成本分布</h3>
+          <div class="tbl" id="vimodtable"></div>
+          <div class="note" style="margin-top:8px">说明：仅统计实际发生的真实遥测，不假设固定缓存命中率；实测缓存复用率 = <code>cache_hits / (cache_hits + api_ok)</code>，同时披露含受限跳过在内的全量缓存占比。</div>
+        </div>
+        <div class="card" style="background:var(--bg)">
+          <h3>按来源获取覆盖率与跳过/失败原因</h3>
+          <div class="tbl" id="vipftable"></div>
+          <div class="note" style="margin-top:8px" id="vifailnote"></div>
+        </div>
+      </div>
+    </div>
+    <div class="card"><h3>各渠道健康度明细</h3><div class="tbl" id="srchealth"></div></div>
+    <div class="grid2" id="diagwrap">
+      <div class="card"><h3>最近标记的错配 / 低质候选</h3><div class="tbl" id="negtable"></div></div>
+      <div class="card"><h3>最近检索失败日志</h3><div class="tbl" id="errtable"></div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><h3>近 30 天检索量</h3><div id="perday"></div></div>
     <div class="grid2">
       <div class="card"><h3>参考视频来源（去重）</h3><div id="byplatform"></div></div>
       <div class="card"><h3>视频类型（去重）</h3><div id="bytype"></div></div>
@@ -112,9 +157,10 @@
         <input type="search" id="vq" placeholder="搜索标题、参考点、品牌、品类、频道，空格分隔多个词">
         <select id="vplatform"><option value="">全部来源</option></select>
         <select id="vtype"><option value="">全部类型</option></select>
-        <select id="vdim"><option value="">全部维度</option><option value="type">类型定向</option><option value="category">同品类</option>
-          <option value="competitor">竞品</option><option value="emotion">情绪主题</option>
-          <option value="structure">结构形式</option><option value="award">获奖标杆</option></select>
+        <select id="vdim"><option value="">全部维度</option><option value="brand">本品牌</option><option value="product">本品</option>
+          <option value="type">类型定向</option><option value="category">同品类 / 产品线1</option><option value="line2">产品线2</option>
+          <option value="line3">产品线3</option><option value="competitor">竞品</option><option value="emotion">情绪主题</option>
+          <option value="structure">结构形式</option><option value="benchmark">行业标杆</option><option value="award">获奖标杆(旧)</option></select>
         <select id="vscore"><option value="0">全部评分</option><option value="7">≥ 7 分</option>
           <option value="8" selected>≥ 8 分</option><option value="9">≥ 9 分</option></select>
         <select id="vclient"><option value="">全部调用方</option></select>
@@ -138,7 +184,7 @@
     <div class="card">
       <div class="filters">
         <select id="tclient"><option value="">全部调用方</option></select>
-        <select id="tkind"><option value="">全部类型</option><option value="search">检索</option><option value="download">下载</option></select>
+        <select id="tkind"><option value="">全部类型</option><option value="search">检索</option><option value="download">下载</option><option value="video-insight">视频核验</option></select>
         <select id="tstatus"><option value="">全部状态</option><option value="queued">排队中</option>
           <option value="running">进行中</option><option value="done">已完成</option><option value="error">失败</option></select>
         <span class="note" id="tauto"></span>
@@ -170,7 +216,7 @@
   </section>
 </div>
 
-<script src="/static/player.js?v=3"></script>
+<script src="/static/player.js?v=5"></script>
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -179,7 +225,7 @@ const get = async url => { const r = await fetch(url, {cache: "no-store"}); if (
 const fmtDur = s => s == null ? "-" : s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, "0")}s`;
 const fmtViews = n => n == null ? "-" : n >= 1e8 ? (n / 1e8).toFixed(1) + "亿" : n >= 1e4 ? (n / 1e4).toFixed(1) + "万" : n;
 const ST = {queued: "排队中", running: "进行中", done: "已完成", error: "失败"};
-const KIND = {search: "检索", download: "下载"};
+const KIND = {search: "检索", download: "下载", "video-insight": "视频核验", relay: "中转播放"};
 
 function kpis(el, items) {
   el.innerHTML = items.map(([l, v, s]) => `<div class="kpi"><div class="l">${esc(l)}</div><div class="v">${esc(v ?? "-")}</div><div class="s">${esc(s || "")}</div></div>`).join("");
@@ -206,8 +252,94 @@ function fillSelect(sel, values) {
   if (values.includes(cur)) sel.value = cur;
 }
 
+const fmtPct = r => r == null ? "-" : (r * 100).toFixed(1) + "%";
+const fmtMs = ms => ms == null || ms === 0 ? "-" : ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+
 // ---------- 概览 ----------
-function loadOverview() { return swrJSON("/api/admin/overview", renderOverview); }
+function loadHealth() { return swrJSON(`/api/admin/source-health?days=${$("#hdays").value || 7}`, renderHealth); }
+function loadOverview() { return Promise.all([swrJSON("/api/admin/overview", renderOverview), loadHealth()]); }
+$("#hdays").onchange = loadHealth;
+
+function renderHealth(h) {
+  const s = h.summary || {}, fb = h.feedback || {};
+  const sf = fb.session_funnel || {}, itf = fb.item_funnel || {}, pb = fb.playback || {}, rt = fb.ratings || {};
+  kpis($("#hkpis"), [
+    ["搜索成功率", fmtPct(s.success_rate), `成功 ${s.ok_runs || 0} / 总计 ${s.runs || 0}（失败 ${s.failed_runs || 0}）`],
+    ["阶段平均耗时", fmtMs(s.avg_total_ms), `拆词 ${fmtMs(s.avg_analyze_ms)} · 召回 ${fmtMs(s.avg_search_ms)} · 重排 ${fmtMs(s.avg_rank_ms)}`],
+    ["会话选片率", fmtPct(sf.select_rate), `净选片 ${sf.select_runs || 0} / ${sf.ok_runs || 0} 次检索（预览率 ${fmtPct(sf.preview_rate)}）`],
+    ["会话下载率", fmtPct(sf.download_rate), `发起 ${sf.download_runs || 0} 次 · 落盘成功 ${sf.download_ok_runs || 0} 次`],
+    ["视频选片 / 下载率", `${fmtPct(itf.select_rate)} / ${fmtPct(itf.download_rate)}`, `选片 ${itf.select_items || 0} · 下载 ${itf.download_items || 0} / 保留 ${itf.kept_items || 0} 条`],
+    ["人工质量反馈", `👍 ${rt.positive || 0} · 👎 ${rt.negative || 0}`, (rt.positive || rt.negative) ? `错配标记 ${rt.negative || 0} 条` : "暂无人工打标"],
+  ]);
+
+  table($("#funnelbox"),
+    [["转化阶段"], ["会话级（去重 run_id）", "num"], ["会话转化率", "num"], ["视频级（去重 url）", "num"], ["视频转化率", "num"]],
+    [
+      ["1. 成功检索 / 保留候选", sf.ok_runs ?? 0, sf.ok_runs ? "100.0%" : "-", itf.kept_items ?? 0, itf.kept_items ? "100.0%" : "-"],
+      ["2. 触发预览", sf.preview_runs ?? 0, fmtPct(sf.preview_rate), itf.preview_items ?? 0, fmtPct(itf.preview_rate)],
+      ["3. 净勾选选片", sf.select_runs ?? 0, fmtPct(sf.select_rate), itf.select_items ?? 0, fmtPct(itf.select_rate)],
+      ["4. 发起手动下载", sf.download_runs ?? 0, fmtPct(sf.download_rate), itf.download_items ?? 0, fmtPct(itf.download_rate)],
+      ["5. 下载落盘成功", sf.download_ok_runs ?? 0, fmtPct(sf.download_ok_rate), itf.download_ok_items ?? 0, itf.kept_items ? fmtPct((itf.download_ok_items || 0) / itf.kept_items) : "-"],
+    ].map(r => `<tr><td>${esc(r[0])}</td><td class="num">${esc(r[1])}</td><td class="num">${esc(r[2])}</td><td class="num">${esc(r[3])}</td><td class="num">${esc(r[4])}</td></tr>`));
+
+  const reasonPairs = (rt.by_reason || []).map(([k, n]) => `${k} ${n}`).join("、");
+  table($("#playbox"), [["观测项"], ["数值", "num"], ["统计口径说明"]], [
+    ["预览总次数", pb.preview_events || 0, `含弹窗打开 ${pb.dwell_events || 0} 次`],
+    ["平均窗口可见停留时长", pb.dwell_events ? fmtMs(pb.avg_dwell_ms) : "-", "弹窗处于前台可见状态的平均毫秒数"],
+    ["平均 <video> 实际播放时长", pb.played_events ? fmtMs(pb.avg_played_ms) : "-", `基于 ${pb.played_events || 0} 次本地/直链/中转播放；另 ${pb.unmeasured_play_events || 0} 次跨域 iframe/外链不计入`],
+    ["负向反馈原因分布", rt.negative || 0, reasonPairs || "暂无错配标记"],
+  ].map(r => `<tr><td>${esc(r[0])}</td><td class="num"><b>${esc(r[1])}</b></td><td><span class="m">${esc(r[2])}</span></td></tr>`));
+
+  table($("#srchealth"),
+    [["渠道"], ["检索轮数", "num"], ["任务数", "num"], ["报错率", "num"], ["零结果率", "num"], ["原始召回", "num"], ["入选数(独占)", "num"], ["入选率", "num"], ["缓存命中", "num"], ["平均/最大耗时", "num"]],
+    (h.by_source || []).map(r => {
+      const errCls = r.error_rate >= 0.2 ? "bad" : r.error_rate > 0 ? "warn" : "ok";
+      const zeroCls = r.zero_rate >= 0.8 ? "bad" : r.zero_rate >= 0.5 ? "warn" : "ok";
+      return `<tr><td><b>${esc(r.source)}</b></td><td class="num">${r.runs}</td><td class="num">${r.tasks}</td>
+        <td class="num"><span class="pill ${errCls}">${fmtPct(r.error_rate)}</span></td>
+        <td class="num"><span class="pill ${zeroCls}">${fmtPct(r.zero_rate)}</span></td>
+        <td class="num">${r.raw_count || 0}</td><td class="num">${r.kept_count || 0} <span class="m">(${r.unique_kept || 0})</span></td>
+        <td class="num">${fmtPct(r.kept_rate)}</td><td class="num">${fmtPct(r.cache_hit_rate)}</td>
+        <td class="num">${fmtMs(r.avg_ms)} <span class="m">/ ${fmtMs(r.max_ms)}</span></td></tr>`;
+    }));
+
+  table($("#negtable"), [["时间"], ["渠道/维度"], ["视频"], ["原因"]],
+    (rt.recent_negative || []).map(it => `<tr><td style="white-space:nowrap">${esc(it.time.slice(5, 16))}</td>
+      <td>${esc(it.platform)}<div class="m">${esc(it.dim)}${it.score != null ? ` · ${it.score}分` : ""}</div></td>
+      <td><a href="${esc(safeUrl(it.canonical_url))}" target="_blank" rel="noopener">${esc((it.title || "").slice(0, 36))}</a>
+        <div class="m"><a href="/#run=${encodeURIComponent(it.run_id)}" target="_blank">${esc(it.run_id)}</a></div></td>
+      <td><span class="pill bad">${esc(it.reason_label)}</span>${it.note ? `<div class="m">${esc(it.note)}</div>` : ""}</td></tr>`));
+
+  table($("#errtable"), [["时间"], ["模式 / 检索词"], ["耗时", "num"], ["错误原因"]],
+    (h.recent_errors || []).map(e => `<tr><td style="white-space:nowrap">${esc(e.time.slice(5, 16))}</td>
+      <td>${esc(e.mode)}：${esc((e.query || "").slice(0, 28))}</td>
+      <td class="num">${fmtMs(e.total_ms)}</td><td><span class="m" style="color:var(--bad)">${esc((e.error || "").slice(0, 80))}</span></td></tr>`));
+
+  const vi = h.video_insight || {};
+  const viLat = vi.latency || {};
+  const modeLabel = {shadow: "影子运行（默认不改UI/排序）", assist: "受控辅助展示（不改排序）", off: "已关闭"}[vi.mode] || vi.mode || "-";
+  $("#vimodebadge").textContent = `模式：${modeLabel} · 单次预算上限 $${(vi.run_budget_usd ?? 0.12).toFixed(2)} · 存活指纹缓存 ${vi.cached_fingerprints_alive || 0} 条`;
+  kpis($("#vikpis"), [
+    ["实测缓存复用率", fmtPct(vi.empirical_cache_hit_rate), `命中 ${vi.cache_hits || 0} / 可解析 ${(vi.cache_hits || 0) + (vi.api_ok || 0)}（全量占比 ${fmtPct(vi.overall_cache_share)}）`],
+    ["视频获取覆盖率", fmtPct(vi.acquisition_coverage_rate), `已核验画面 ${vi.verified_candidates || 0} / 未熔断 ${(vi.total_events || 0) - (vi.budget_skips || 0)} 条`],
+    ["累计 / 单次均耗成本", `$${(vi.total_cost_usd || 0).toFixed(4)}`, `分析 ${vi.runs_analyzed || 0} 轮 · 轮均 $${(vi.avg_run_cost_usd || 0).toFixed(4)} · 今日 $${(vi.today_cost_usd || 0).toFixed(4)}`],
+    ["单条 API 平均 / P90 耗时", fmtMs(viLat.avg_total_ms), `拉流预处理 ${fmtMs(viLat.avg_fetch_ms)} · 推理 ${fmtMs(viLat.avg_infer_ms)} · P90 ${fmtMs(viLat.p90_total_ms)}`],
+    ["跳过与异常统计", `跳过 ${(vi.unverified_skips || 0) + (vi.budget_skips || 0)} · 失败 ${vi.errors || 0}`, `平台受限跳过 ${vi.unverified_skips || 0} · 预算熔断 ${vi.budget_skips || 0}`],
+  ]);
+  table($("#vimodtable"),
+    [["输入形态"], ["事件数", "num"], ["API调用", "num"], ["缓存命中", "num"], ["拉流/推理均值", "num"], ["费用($)", "num"]],
+    (vi.by_modality || []).map(m => `<tr><td><code>${esc(m.modality)}</code></td><td class="num">${m.count}</td>
+      <td class="num">${m.api_calls}</td><td class="num">${m.cache_hits}</td>
+      <td class="num">${m.api_calls ? `${fmtMs(m.avg_fetch_ms)} / ${fmtMs(m.avg_infer_ms)}` : "-"}</td>
+      <td class="num">$${(m.cost_usd || 0).toFixed(4)}</td></tr>`));
+  table($("#vipftable"),
+    [["来源平台"], ["评估条数", "num"], ["已核验画面", "num"], ["缓存命中", "num"], ["跳过/失败", "num"], ["覆盖率", "num"]],
+    (vi.by_platform || []).map(p => `<tr><td><b>${esc(p.platform)}</b></td><td class="num">${p.total}</td>
+      <td class="num">${p.verified}</td><td class="num">${p.cache_hits}</td>
+      <td class="num">${p.skipped} / ${p.errors}</td><td class="num">${fmtPct(p.coverage_rate)}</td></tr>`));
+  const failPairs = (vi.by_fail_reason || []).map(([k, n]) => `${k} (${n})`).join("、");
+  $("#vifailnote").textContent = failPairs ? `跳过与失败原因明细：${failPairs}` : "暂无跳过或调用失败记录。";
+}
 function renderOverview(o) {
   const k = o.kpi;
   kpis($("#kpis"), [
@@ -229,7 +361,7 @@ function renderOverview(o) {
     o.recent_runs.map(r => `<tr><td>${esc(r.created)}</td><td>${esc(r.client)}</td>
       <td>${esc(r.product)}<div class="m">${esc(r.category)}</div></td><td><span class="m">${esc((r.brief || "").slice(0, 40))}</span></td>
       <td class="num">${r.kept}</td><td class="num">${r.sources.length}</td>
-      <td style="white-space:nowrap"><a href="/#run=${encodeURIComponent(r.run_id)}" target="_blank">查看</a></td></tr>`));
+      <td style="white-space:nowrap">${r.web_accessible === false ? `<span class="m">API 租户</span>` : `<a href="/#run=${encodeURIComponent(r.run_id)}" target="_blank">查看</a>`}</td></tr>`));
 }
 
 // ---------- 视频库 ----------
@@ -252,17 +384,17 @@ function renderVideos(r, append) {
         .map(t => `<option value="${esc(t.key)}">${esc(t.name)}</option>`).join(""))).catch(() => { vTypes = null; });
   }
   $("#vtchips").innerHTML = r.types.map(([k, n, c]) => `<span class="chip ${$("#vtype").value === k ? "on" : ""}" data-vt="${esc(k)}">${esc(n)} ${c}</span>`).join("");
-  $("#vstat").textContent = `共 ${r.total} 条（同一视频出现在多次检索中只算一条）`;
+  $("#vstat").textContent = `共 ${r.total} 条（同一视频出现在多次检索中只算一条 · 内部灰度候选池：仅依据元数据筛选，拉片前请人工看片核实）`;
   $("#vchips").innerHTML = r.platforms.map(([n, c]) => `<span class="chip ${vPlatform === n ? "on" : ""}" data-pf="${esc(n)}">${esc(n)} ${c}</span>`).join("");
   const cards = r.items.map(v => `<div class="vc">
-    <a class="thumb" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${playAttrs(v.url, v.title, v.platform, v.local)}>
+    <a class="thumb" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${playAttrs(v.url, v.title, v.platform, v.local, "", v.run_id)}>
       <img src="${esc(thumbUrl(v.thumbnail, 480))}" loading="lazy" decoding="async" alt=""><span class="play">▶</span>
       <span class="badge">${esc(v.platform)}${v.duration ? " · " + Math.floor(v.duration / 60) + ":" + String(v.duration % 60).padStart(2, "0") : ""}</span>
       <span class="badge score">${esc(v.score)}分</span><span class="badge ty" title="${v.vtype_guessed ? "旧结果，按标题关键词粗分" : "AI 判断"}">${esc(v.vtype_name)}${v.vtype_guessed ? "?" : ""}</span>${v.local ? `<span class="badge dl">已下载</span>` : ""}</a>
-    <div class="vb"><a class="vt" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${playAttrs(v.url, v.title, v.platform, v.local)}>${esc(v.title)}</a>
+    <div class="vb"><a class="vt" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener" ${playAttrs(v.url, v.title, v.platform, v.local, "", v.run_id)}>${esc(v.title)}</a>
       <div class="meta">${esc([v.channel, v.views != null ? "播放 " + fmtViews(v.views) : "", v.dim_name].filter(Boolean).join(" · "))}</div>
       ${v.reference ? `<div class="ref">${esc(v.reference)}</div>` : ""}
-      <div class="meta" style="margin-top:auto">来自：<a href="/#run=${encodeURIComponent(v.run_id)}" target="_blank">${esc(v.product || v.run_id)}</a> · ${esc(v.created.slice(0, 10))}</div>
+      <div class="meta" style="margin-top:auto">来自：${v.run_id ? `<a href="/#run=${encodeURIComponent(v.run_id)}" target="_blank">${esc(v.product || v.run_id)}</a>` : esc(v.product || v.client || "API 租户")} · ${esc(v.created.slice(0, 10))}</div>
     </div></div>`).join("");
   $("#vgrid").innerHTML = append ? $("#vgrid").innerHTML + cards : (cards || `<div class="empty">没有符合条件的视频</div>`);
   vOffset += r.items.length;
@@ -309,7 +441,7 @@ function renderTasks(all) {
       <td><span class="pill ${t.status}">${ST[t.status] || t.status}</span></td>
       <td class="num">${fmtDur(t.wait)}</td><td class="num">${fmtDur(t.duration)}</td><td>${esc(t.external_id || "")}</td>
       <td><span class="m" title="${esc(t.error || t.last)}">${esc((t.error || t.last || "").slice(0, 60))}</span></td>
-      <td style="white-space:nowrap">${t.run_id && t.status === "done" ? `<a href="/#run=${encodeURIComponent(t.run_id)}" target="_blank">查看结果</a>`
+      <td style="white-space:nowrap">${t.run_id && t.status === "done" && t.web_accessible !== false ? `<a href="/#run=${encodeURIComponent(t.run_id)}" target="_blank">查看结果</a>`
         : t.can_retry ? `<button class="btn" style="padding:3px 10px;font-size:12px" data-retry="${esc(t.id)}">重试</button>`
         : t.retried_by ? `<span class="m">已重试</span>` : ""}</td></tr>`));
   $("#ttable").querySelectorAll("[data-retry]").forEach(b => b.onclick = async () => {

@@ -1,0 +1,104 @@
+{
+  "version": "1.2",
+  "description": "D1 搜索质量评测基准集：覆盖国内/欧美/日韩市场的品牌与产品文字检索及固定真实商品图检索，供离线回溯、人工盲评、推荐理由核验与 A/B 对比使用。",
+  "cases": [
+    {
+      "id": "cn_beverage_brand",
+      "mode": "text",
+      "query": "三顿半",
+      "query_type": "brand",
+      "brief": "精品速溶咖啡品牌广告与爆款短片",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "cn_beverage_product",
+      "mode": "text",
+      "query": "无糖气泡水",
+      "query_type": "product",
+      "brief": "30秒清爽饮料 TVC，面向城市年轻白领",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "cn_beauty_product",
+      "mode": "text",
+      "query": "抗老精华液",
+      "query_type": "product",
+      "brief": "护肤功效与质感展示，兼顾 TVC 与达人种草",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "cn_tech_product",
+      "mode": "text",
+      "query": "降噪蓝牙耳机",
+      "query_type": "product",
+      "brief": "通勤降噪痛点与沉浸音质表现",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "us_sportswear_brand",
+      "mode": "text",
+      "query": "Nike",
+      "query_type": "brand",
+      "brief": "Brand anthem and athletic commercial spots",
+      "target_market": "US",
+      "target_languages": ["en"]
+    },
+    {
+      "id": "us_coffee_brand",
+      "mode": "text",
+      "query": "Oatly",
+      "query_type": "brand",
+      "brief": "Playful oat milk brand commercials and campaigns",
+      "target_market": "US",
+      "target_languages": ["en"]
+    },
+    {
+      "id": "jp_skincare_brand",
+      "mode": "text",
+      "query": "Shiseido",
+      "query_type": "brand",
+      "brief": "日本护肤品牌 TVC 与美学叙事广告",
+      "target_market": "JP",
+      "target_languages": ["ja", "en"]
+    },
+    {
+      "id": "kr_beauty_brand",
+      "mode": "text",
+      "query": "Laneige",
+      "query_type": "brand",
+      "brief": "韩国美妆护肤广告与水润妆效短片",
+      "target_market": "KR",
+      "target_languages": ["ko", "en"]
+    },
+    {
+      "id": "cn_img_beverage",
+      "mode": "image",
+      "optional": false,
+      "image": "tests/eval_images/sample_beverage.jpg",
+      "image_sha256": "ee2f42924c81e0531dcb7beb4fbae11fc77e7e035a8a1bd5efc443218bc6ad23",
+      "product_desc": "元气森林白桃味苏打气泡水 480mL 透明瓶装（0糖｜0脂｜0卡）",
+      "image_source": "复用仓库内 Phase 2A 在线验证运行产物 runs/20261125-175551/product.jpg",
+      "usage_permission": "仅限内部研发搜索评测输入使用；画面含第三方商品包装与商标，不得用于公开数据集分发或商业宣传",
+      "brief": "30秒TVC，年轻白领，零糖白桃苏打气泡水，清爽解腻",
+      "target_market": "CN",
+      "target_languages": ["zh"]
+    },
+    {
+      "id": "us_img_skincare",
+      "mode": "image",
+      "optional": false,
+      "image": "tests/eval_images/sample_skincare.jpg",
+      "image_sha256": "9564f78597f3291de21d9899b50994352a0ce74162634f9b6d025a777cb7c104",
+      "product_desc": "Skeyndor Natural Defence Age Defence SPF30 CC Cream（管装抗老防晒修颜护肤霜，色号 01）",
+      "image_source": "Wikimedia Commons File:CC_cream.jpg (https://commons.wikimedia.org/wiki/File:CC_cream.jpg)",
+      "usage_permission": "图片版权为 CC0 1.0 Universal 公有领域奉献（无需署名）；包装含第三方商标标识，仅作内部评测输入使用",
+      "brief": "Anti-aging SPF30 skincare and colour-correcting face cream commercial",
+      "target_market": "US",
+      "target_languages": ["en"]
+    }
+  ]
+}

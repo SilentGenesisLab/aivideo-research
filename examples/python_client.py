@@ -46,5 +46,6 @@ if __name__ == "__main__":
     for d in run["dimensions"]:
         print(f"\n【{d['name']}】参考什么：{d['what_to_learn']}")
         for v in d["videos"][:3]:
-            print(f"  {v['score']}分 [{v['platform']}] {v['title']}\n      {v['url']}\n      参考：{v['reference']}")
+            sc = "未评分(降级)" if v.get("rank_fallback") or v.get("score") is None else f"{v['score']}分"
+            print(f"  {sc} [{v['platform']}] {v['title']}\n      {v['url']}\n      参考：{v['reference']}")
     print("\n报告：", run["report_url"])

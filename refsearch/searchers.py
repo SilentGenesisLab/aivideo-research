@@ -14,6 +14,7 @@ import re
 import threading
 import time
 import urllib.parse
+from contextlib import contextmanager
 
 import requests
 
@@ -21,6 +22,39 @@ from . import config
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
+
+# 线程局部调用元信息：reset_call_meta / last_call_meta 都在同一检索工作线程内完成；
+# bypass_cache 也作用于当前工作线程，由 pipeline.run_search(..., fresh=True) 在每个工作线程内显式进入。
+_CALL_META = threading.local()
+
+
+def reset_call_meta() -> None:
+    _CALL_META.cache_hit = False
+    _CALL_META.backend = None
+    _CALL_META.fallback_from_api = False
+
+
+def last_call_meta() -> dict:
+    return {
+        "cache_hit": bool(getattr(_CALL_META, "cache_hit", False)),
+        "backend": getattr(_CALL_META, "backend", None),
+        "fallback_from_api": bool(getattr(_CALL_META, "fallback_from_api", False)),
+    }
+
+
+def _cache_bypassed() -> bool:
+    return bool(getattr(_CALL_META, "bypass_cache", False))
+
+
+@contextmanager
+def bypass_cache(enabled: bool = True):
+    """在当前线程内临时绕过检索结果磁盘缓存（供 --fresh 基线评测与探针使用）。"""
+    prev = getattr(_CALL_META, "bypass_cache", False)
+    _CALL_META.bypass_cache = bool(enabled)
+    try:
+        yield
+    finally:
+        _CALL_META.bypass_cache = prev
 
 
 def _proxies(platform: str) -> dict | None:
@@ -57,6 +91,8 @@ def _yt_cache_key(query: str, limit: int, region: str = "", order: str = "") -> 
 
 
 def _yt_cache_get(query: str, limit: int, region: str = "", order: str = "") -> list[dict] | None:
+    if _cache_bypassed():
+        return None
     p = _YT_CACHE_DIR / f"{_yt_cache_key(query, limit, region, order)}.json"
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
@@ -64,16 +100,24 @@ def _yt_cache_get(query: str, limit: int, region: str = "", order: str = "") -> 
         return None
     if time.time() - d.get("t", 0) > config.YOUTUBE_CACHE_TTL:
         return None
-    return d.get("v")
+    v = d.get("v")
+    if v is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = d.get("backend") or "cache"
+        return [dict(x) for x in v]
+    return None
 
 
 def _yt_cache_put(query: str, limit: int, videos: list[dict],
-                  region: str = "", order: str = "") -> None:
+                  region: str = "", order: str = "", backend: str = "") -> None:
     try:
         _YT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         p = _YT_CACHE_DIR / f"{_yt_cache_key(query, limit, region, order)}.json"
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"t": time.time(), "v": videos}, ensure_ascii=False), encoding="utf-8")
+        payload = {"t": time.time(), "v": videos}
+        if backend:
+            payload["backend"] = backend
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp.replace(p)
     except OSError:
         pass
@@ -196,8 +240,9 @@ def _youtube_ytdlp(query: str, limit: int) -> list[dict]:
     import yt_dlp
 
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
-    if config.PROXY_URL:
-        opts["proxy"] = config.PROXY_URL
+    proxy = config.proxy_for("youtube")
+    if proxy:
+        opts["proxy"] = proxy
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
     out = []
@@ -215,25 +260,31 @@ def _youtube_ytdlp(query: str, limit: int) -> list[dict]:
     return out
 
 
-def search_youtube(query: str, limit: int = 8, region: str = "", order: str = "") -> list[dict]:
+def search_youtube(query: str, limit: int = 8, region: str = "", order: str = "",
+                   skip_api: bool = False) -> list[dict]:
     """YouTube 检索。
 
     region（ISO 国家码，如 US/KR/JP）和 order（date/rating/relevance/title/videoCount/viewCount）
-    只在配了 YOUTUBE_API_KEY 时生效；没 key 走 yt-dlp 时忽略，不会报错。
+    只在配了 YOUTUBE_API_KEY 且 skip_api=False 时生效；没 key 或 skip_api=True 走 yt-dlp 时忽略。
     想要"某国爆款榜"用它下面的 youtube_trending()，那个便宜 100 倍。
     """
     hit = _yt_cache_get(query, limit, region, order)
     if hit is not None:
         return hit
-    if config.YOUTUBE_API_KEY:
+    backend = "ytdlp"
+    if config.YOUTUBE_API_KEY and not skip_api:
         try:
             out = _youtube_api(query, limit, region, order)
+            backend = "api"
         except Exception:
+            _CALL_META.fallback_from_api = True
             out = _youtube_ytdlp(query, limit)
+            backend = "ytdlp"
     else:
         out = _youtube_ytdlp(query, limit)
+    _CALL_META.backend = backend
     if out:
-        _yt_cache_put(query, limit, out, region, order)
+        _yt_cache_put(query, limit, out, region, order, backend=backend)
     return out
 
 
@@ -309,16 +360,21 @@ def _gads_rpc(path: str, body: dict) -> dict:
 
 
 def _gads_advertiser(query: str) -> tuple[str, str] | None:
-    """关键词 → 广告主。品牌名通常在查询开头，所以从短到长试；都不行就当作域名查。"""
+    """关键词 → 广告主。品牌名通常在查询开头，所以从短到长试；都不行就当作域名查。
+    仅在接口正常返回 200 且确实无广告主时返回 None；全部请求报错或遇到 429 时向上抛出异常。"""
     words = query.split()
+    last_err: Exception | None = None
+    had_ok = False
     for q in dict.fromkeys([words[0] if words else query, " ".join(words[:2]), query]):
         if not q:
             continue
         try:
             j = _gads_rpc("/anji/_/rpc/SearchService/SearchSuggestions", {"1": q, "2": 10, "3": 0})
+            had_ok = True
         except Exception as e:
+            last_err = e
             if "429" in str(e):
-                return None
+                raise
             continue
         for s in j.get("1") or []:
             adv = s.get("1") or {}
@@ -327,7 +383,11 @@ def _gads_advertiser(query: str) -> tuple[str, str] | None:
     try:
         j = _gads_rpc("/anji/_/rpc/SearchService/SearchCreatives",
                       {"2": 40, "3": {"12": {"1": query}}, "7": {"1": 1}})
-    except Exception:
+        had_ok = True
+    except Exception as e:
+        last_err = e
+        if not had_ok or "429" in str(e):
+            raise
         return None
     for a in j.get("1") or []:
         if a.get("1"):
@@ -360,12 +420,17 @@ def _yt_meta(url: str) -> dict:
 
 
 def _gads_cache_get(query: str, limit: int) -> list[dict] | None:
+    if _cache_bypassed():
+        return None
     p = _GADS_CACHE_DIR / f"{hashlib.sha1(f'{query}|{limit}'.encode()).hexdigest()}.json"
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return d.get("v") if time.time() - d.get("t", 0) <= 21600 else None
+    if time.time() - d.get("t", 0) <= 21600 and d.get("v") is not None:
+        _CALL_META.cache_hit = True
+        return [dict(x) for x in d["v"]]
+    return None
 
 
 def _gads_cache_put(query: str, limit: int, videos: list[dict]) -> None:
@@ -380,21 +445,18 @@ def _gads_cache_put(query: str, limit: int, videos: list[dict]) -> None:
 
 
 def search_gads(query: str, limit: int = 8) -> list[dict]:
-    if time.time() < _GADS_BLOCK["until"]:
-        return []
     hit = _gads_cache_get(query, limit)
     if hit is not None:
         return hit
+    if time.time() < _GADS_BLOCK["until"]:
+        raise RuntimeError("Google 广告透明度触发 429 限流冷却中")
     adv = _gads_advertiser(query)
     if not adv:
         return []
     aid, name = adv
-    try:
-        j = _gads_rpc("/anji/_/rpc/SearchService/SearchCreatives",
-                      {"2": min(100, max(limit * 5, 40)),
-                       "3": {"12": {"1": "", "2": True}, "13": {"1": [aid]}}, "7": {"1": 1}})
-    except Exception:
-        return []
+    j = _gads_rpc("/anji/_/rpc/SearchService/SearchCreatives",
+                  {"2": min(100, max(limit * 5, 40)),
+                   "3": {"12": {"1": "", "2": True}, "13": {"1": [aid]}}, "7": {"1": 1}})
     items = [i for i in (j.get("1") or []) if i.get("4") == 3 and i.get("2")]
     items = items[:min(len(items), max(limit * 3, 12))]
 
@@ -444,11 +506,12 @@ def _meta_video(snapshot_url: str) -> str:
     return m.group(1).replace("\\/", "/") if m else ""
 
 
-def search_meta_ads(query: str, limit: int = 8) -> list[dict]:
+def search_meta_ads(query: str, limit: int = 8, wait_timeout: float = 90) -> list[dict]:
     hit = _gads_cache_get("meta:" + query, limit)
     if hit is not None:
         return hit
-    out = _meta_graph(query, limit) if config.META_AD_LIBRARY_TOKEN else _meta_scrape(query, limit)
+    out = (_meta_graph(query, limit) if config.META_AD_LIBRARY_TOKEN
+           else _meta_scrape(query, limit, wait_timeout=wait_timeout))
     if out:
         _gads_cache_put("meta:" + query, limit, out)
     return out
@@ -460,64 +523,86 @@ _META_CARD_ID = re.compile(r"Library ID:\s*(\d+)")
 _META_START = re.compile(r"Started running on (\w{3} \d{1,2}, \d{4})")
 
 
-def _meta_scrape(query: str, limit: int) -> list[dict]:
-    # 先用 adlib 解析页面内嵌的广告 JSON（按曝光排序、带投放天数/版本数）；失败再退回按 DOM 位置归属
-    try:
-        from . import adlib
-        country = (config.META_AD_LIBRARY_COUNTRIES or ["US"])[0].strip() or "US"
-        got = adlib.meta_ads(query, country, True, "", limit)
-    except Exception:
-        got = []
+def _meta_scrape(query: str, limit: int, wait_timeout: float = 90) -> list[dict]:
+    # 先用 adlib 解析页面内嵌的广告 JSON（按曝光排序、带投放天数/版本数）；
+    # 页面结构改版导致未解析出记录或字段异常时，再退回按 DOM 位置归属。
+    # 无头浏览器槽位繁忙、未安装 playwright、导航超时或出口 IP 被登录墙拦截时直接抛错，避免重复拉起第二次 Chromium。
+    country = (config.META_AD_LIBRARY_COUNTRIES or ["US"])[0].strip() or "US"
+    got: list[dict] = []
+    fallback_dom = False
+    with config.browser_slot(timeout=wait_timeout):
+        try:
+            from . import adlib
+            got = adlib.meta_ads(query, country, True, "", limit)
+        except (LookupError, TypeError, ValueError, AttributeError):
+            fallback_dom = True
+        except Exception as e:
+            raise RuntimeError(f"Meta 广告库抓取失败：{str(e)[:200]}") from e
     if got:
+        _CALL_META.backend = "adlib_graphql"
         return [_video(
-            "Meta 广告库", g["ad_id"], g["video_url"], g["title"][:120] or f"{g['advertiser']} 视频广告",
+            "Meta 广告库", g["ad_id"],
+            (g.get("video_url") or "").split("&bytestart")[0].split("&byteend")[0],
+            g["title"][:120] or f"{g['advertiser']} 视频广告",
             g["advertiser"], None, None, g["cover"],
             f"Meta 广告资料库在投视频广告；广告主：{g['advertiser']}；开始投放：{g['first_seen'] or '未知'}，"
             f"已投 {g['active_days'] or '?'} 天，{g['metrics'].get('versions') or 1} 个版本。素材文案：{g.get('body') or g['title']}",
-            g["first_seen"]) for g in got]
-    return _meta_scrape_dom(query, limit)
+            g["first_seen"]) for g in got if g.get("video_url")]
+    out = _meta_scrape_dom(query, limit, wait_timeout=wait_timeout)
+    if out or fallback_dom:
+        _CALL_META.backend = "dom_fallback"
+    return out
 
 
-def _meta_scrape_dom(query: str, limit: int) -> list[dict]:
+def _meta_scrape_dom(query: str, limit: int, wait_timeout: float = 90) -> list[dict]:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        return []
+        raise RuntimeError("服务器未安装 playwright，无法抓取 Meta 广告库")
+    from .resolve import _chrome_path
+
     country = (config.META_AD_LIBRARY_COUNTRIES or ["US"])[0].strip() or "US"
     url = ("https://www.facebook.com/ads/library/?active_status=active&ad_type=all"
            f"&country={country}&search_type=keyword_unordered&media_type=video&q={urllib.parse.quote(query)}")
     proxy = config.proxy_for("meta") or config.active_proxy()
     if proxy.startswith("socks5h://"):  # Chromium 不认 socks5h，它不支持代理侧解析 DNS
         proxy = "socks5://" + proxy[len("socks5h://"):]
-    try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True,
-                                         proxy={"server": proxy} if proxy else None)
-            page = browser.new_context(
-                locale="en-US", viewport={"width": 1400, "height": 1000},
-                user_agent=UA).new_page()
-            page.goto(url, timeout=90000, wait_until="domcontentloaded")
-            page.wait_for_timeout(8000)
-            for _ in range(2):  # 往下滚两屏，够 limit 条就停
-                page.mouse.wheel(0, 2500)
-                page.wait_for_timeout(2200)
-            raw = page.evaluate("""() => {
-              const cards = [];
-              for (const d of document.querySelectorAll('div')) {
-                const t = d.innerText || '';
-                if (!/Library ID:\\s*\\d+/.test(t) || t.length > 1200) continue;
-                const r = d.getBoundingClientRect();
-                cards.push({text: t, top: r.top, bottom: r.bottom});
-              }
-              const vids = [...document.querySelectorAll('video')].map(v => {
-                const r = v.getBoundingClientRect();
-                return {src: v.src || v.currentSrc || '', top: r.top, bottom: r.bottom};
-              });
-              return {cards, vids};
-            }""")
-            browser.close()
-    except Exception:
-        return []
+    with config.browser_slot(timeout=wait_timeout):
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(
+                    headless=True,
+                    executable_path=_chrome_path(),
+                    proxy={"server": proxy} if proxy else None,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                try:
+                    page = browser.new_context(
+                        locale="en-US", viewport={"width": 1400, "height": 1000},
+                        user_agent=UA).new_page()
+                    page.goto(url, timeout=90000, wait_until="domcontentloaded")
+                    page.wait_for_timeout(8000)
+                    for _ in range(2):  # 往下滚两屏，够 limit 条就停
+                        page.mouse.wheel(0, 2500)
+                        page.wait_for_timeout(2200)
+                    raw = page.evaluate("""() => {
+                      const cards = [];
+                      for (const d of document.querySelectorAll('div')) {
+                        const t = d.innerText || '';
+                        if (!/Library ID:\\s*\\d+/.test(t) || t.length > 1200) continue;
+                        const r = d.getBoundingClientRect();
+                        cards.push({text: t, top: r.top, bottom: r.bottom});
+                      }
+                      const vids = [...document.querySelectorAll('video')].map(v => {
+                        const r = v.getBoundingClientRect();
+                        return {src: v.src || v.currentSrc || '', top: r.top, bottom: r.bottom};
+                      });
+                      return {cards, vids};
+                    }""")
+                finally:
+                    browser.close()
+        except Exception as e:
+            raise RuntimeError(f"Meta 广告库抓取失败：{str(e)[:200]}") from e
 
     out, seen = [], set()
     for v in raw.get("vids") or []:
@@ -636,14 +721,14 @@ class _Bili:
         return self.session.get(f"https://api.bilibili.com{path}", params=params, timeout=15).json()
 
     def _try(self, query: str) -> list | None:
-        """依次尝试两个搜索接口；被风控（返回 v_voucher）时返回 None。"""
+        """依次尝试两个搜索接口；被风控（返回 v_voucher）或凭证失效时重建会话后重试。"""
         r = self._get("/x/web-interface/wbi/search/type",
                       {"search_type": "video", "keyword": query, "page": 1})
         data = r.get("data") or {}
         if r.get("code") == 0 and "result" in data:
             return data["result"] or []
-        if r.get("code") not in (0, None):  # 签名/cookie 失效之类，重建会话
-            self._init()
+        # code!=0 或 code==0 但无 result（命中 v_voucher 风控）均需重建会话刷新 buvid3 / bili_ticket
+        self._init()
         time.sleep(1)
         r = self._get("/x/web-interface/wbi/search/all/v2", {"keyword": query})
         data = r.get("data") or {}
@@ -652,14 +737,15 @@ class _Bili:
                 if blk.get("result_type") == "video":
                     return blk.get("data") or []
             return []
+        self.session = None
         return None
 
     def search(self, query: str, limit: int) -> list[dict]:
         with self.lock:
-            if not self.session or time.time() - self.created > 1800:
-                self._init()
             items = None
             for attempt in range(2):
+                if not self.session or time.time() - self.created > 1800:
+                    self._init()
                 items = self._try(query)
                 if items is not None:
                     break
@@ -742,7 +828,9 @@ def _platform_of(url: str) -> str:
 
 def _bing_videos(host: str, query: str, limit: int, only: str | None = None) -> list[dict]:
     with _bing_lock:
-        t = _bing_session.get(f"https://{host}/videos/search", params={"q": query}, timeout=15).text
+        r = _bing_session.get(f"https://{host}/videos/search", params={"q": query}, timeout=15)
+    r.raise_for_status()
+    t = r.text
     out, seen = [], set()
     for raw in re.findall(r'vrhm="([^"]+)"', t):
         try:
@@ -757,9 +845,10 @@ def _bing_videos(host: str, query: str, limit: int, only: str | None = None) -> 
         seen.add(url)
         m = re.match(r"更多\s*(.+?)\s*视频$|More from\s*(.+)$", (i.get("capt") or {}).get("crtnamemore", ""))
         channel = (m.group(1) or m.group(2)) if m else ""
-        vid = canonical(url).rstrip("/").rsplit("/", 1)[-1]
+        c = canonical(url)
+        vid = _vid_of(c)
         out.append(_video(
-            _platform_of(url), vid, canonical(url), html.unescape(i.get("vt", "")), channel,
+            _platform_of(url), vid, c, html.unescape(i.get("vt", "")), channel,
             _dur(i.get("du")), None,
             f"https://tse1.mm.bing.net/th?id={i['thid']}&w=480&h=270&c=7" if i.get("thid") else "",
         ))
@@ -786,15 +875,24 @@ def _title_matches(title: str, query: str) -> bool:
 def _bing_site(query: str, limit: int, only: str, suffixes: tuple[str, ...],
                host: str = "cn.bing.com") -> list[dict]:
     """借必应视频检索某个站点：依次尝试几种后缀写法，只保留标题含关键词的结果。
-    必应对个别写法会“跑偏”（返回无关视频），所以要做相关性过滤并换写法补足。"""
+    必应对个别写法会“跑偏”（返回无关视频），所以要做相关性过滤并换写法补足；
+    各后缀单独容错，仅当全部后缀均报错且未拿到任何结果时才向上抛异常。"""
     out, seen = [], set()
+    last_err: Exception | None = None
     for suffix in suffixes:
-        for v in _bing_videos(host, f"{query} {suffix}", limit * 3, only=only):
+        try:
+            vids = _bing_videos(host, f"{query} {suffix}", limit * 3, only=only)
+        except Exception as e:
+            last_err = e
+            continue
+        for v in vids:
             if v["url"] not in seen and _title_matches(v["title"], query):
                 seen.add(v["url"])
                 out.append(v)
         if len(out) >= min(3, limit):
             break
+    if not out and last_err is not None:
+        raise last_err
     return out[:limit]
 
 
@@ -811,23 +909,319 @@ def search_web_intl(query: str, limit: int = 8) -> list[dict]:
     return _bing_videos("www.bing.com", query, limit)
 
 
+_TRACKING_PARAMS = {"fbclid", "gclid", "msclkid", "mc_cid", "mc_eid", "ref"}
+_AD_LIB_DOMAINS = ("ispot.tv", "adsoftheworld.com", "adweek.com", "culturepub.fr")
+_YT_EMBED_RESERVED = {"videoseries", "live_stream"}
+_BILI_HOSTS = {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}
+_YT_HOSTS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+    "youtube-nocookie.com", "www.youtube-nocookie.com",
+}
+_YT_V_PATHS = {
+    "", "/", "/watch", "/watch/", "/watch_popup", "/watch_popup/",
+    "/embed", "/embed/", "/watch.php", "/watch.php/",
+}
+_DOUYIN_HOSTS = {
+    "douyin.com", "www.douyin.com", "m.douyin.com", "jingxuan.douyin.com",
+    "iesdouyin.com", "www.iesdouyin.com",
+}
+_YOUKU_HOSTS = {"youku.com", "www.youku.com", "v.youku.com", "m.youku.com"}
+_ACFUN_HOSTS = {"acfun.cn", "www.acfun.cn", "m.acfun.cn"}
+_DM_HOSTS = {"dailymotion.com", "www.dailymotion.com"}
+_DIGITALING_HOSTS = {"digitaling.com", "www.digitaling.com", "m.digitaling.com"}
+_IQIYI_HOSTS = {"iqiyi.com", "www.iqiyi.com", "m.iqiyi.com"}
+_QQ_MOBILE_PLAY_PATHS = {"/play.html", "/x/m/play", "/x/m/play/", "/z/msite/play-short/index.html"}
+_XPC_HOSTS = {"xinpianchang.com", "www.xinpianchang.com", "m.xinpianchang.com"}
+_VIMEO_HOSTS = {"vimeo.com", "www.vimeo.com"}
+
+
+_DM_PLAYER_PATH_RE = re.compile(r"^/player(?:/[0-9A-Za-z_-]+)?\.html/?$", re.I)
+
+
+def _qs_int(qs: dict[str, list[str]], *names: str) -> int | None:
+    """大小写不敏感地读取首个纯数字查询参数值。"""
+    lower = {k.lower(): v for k, v in qs.items()}
+    for name in names:
+        raw = (lower.get(name.lower()) or [""])[0]
+        if re.fullmatch(r"\d+", raw):
+            return int(raw)
+    return None
+
+
+def _bili_params(qs: dict[str, list[str]], allow_page_alias: bool = False) -> list[tuple[str, int]]:
+    """提取 B 站分集标识参数：cid / episodeId（>0）与 p>=2（p=1 为默认第一集省去）。"""
+    cid = _qs_int(qs, "cid")
+    ep = _qs_int(qs, "episodeId")
+    p = _qs_int(qs, "p", "page") if allow_page_alias else _qs_int(qs, "p")
+    params: list[tuple[str, int]] = []
+    if cid and cid > 0:
+        params.append(("cid", cid))
+    if ep and ep > 0:
+        params.append(("episodeId", ep))
+    if p and p >= 2:
+        params.append(("p", p))
+    return params
+
+
 def canonical(url: str) -> str:
-    """统一地址，便于跨来源去重：B 站去掉参数和末尾斜杠，YouTube 只保留 v。"""
-    u = urllib.parse.urlparse(url)
-    host = u.netloc.lower()
-    if "bilibili.com" in host:
-        m = re.search(r"(BV[0-9A-Za-z]{10})", u.path)
+    """统一地址，便于跨来源去重与下载缓存复用。
+
+    只处理 http(s)（及协议相对 //）链接，按精确播放子域名与播放路径白名单规范化；
+    API 接口页、搜索页、未登记站点以及含签名/鉴权参数的直链一律原样返回。
+    """
+    raw = url.strip() if isinstance(url, str) else ""
+    if not raw:
+        return url
+    if raw.startswith("//") and not raw.startswith("///"):
+        raw = "https:" + raw
+    try:
+        u = urllib.parse.urlparse(raw)
+        host = (u.hostname or "").lower()
+    except ValueError:
+        return url
+    if u.scheme.lower() not in ("http", "https") or not host:
+        return url
+    # 合法 FQDN 域名末尾允许带一个 DNS 根点（如 www.youtube.com.）；双点等非法形式直接拒收
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or host.endswith("."):
+        return url
+    path = u.path
+    qs = urllib.parse.parse_qs(u.query)
+
+    # B 站：主站/移动站播放路径（/video/、/s/video/、/medialist/play/、/list/）与 player.bilibili.com 播放器页
+    # 保留 p>=2；若带 cid 或 episodeId，则在 player.bilibili.com（或主站）中保留这些分集参数，绝不把不同分集合成同一 BV
+    if host in _BILI_HOSTS:
+        m = (re.fullmatch(r"/(?:s/)?video/[Bb][Vv]([0-9A-Za-z]{10})(?:\.html|/index\.html)?/?", path)
+             or re.fullmatch(r"/(?:medialist/play|list)/(?:watchlater|ml\d+)/[Bb][Vv]([0-9A-Za-z]{10})/?", path, re.I))
         if m:
-            return f"https://www.bilibili.com/video/{m.group(1)}"
-    if "youtube.com" in host:
-        v = urllib.parse.parse_qs(u.query).get("v")
-        if v:
-            return f"https://www.youtube.com/watch?v={v[0]}"
-    if "douyin.com" in host:
-        m = re.search(r"/video/(\d+)", u.path)
+            params = _bili_params(qs)
+            suffix = f"?{urllib.parse.urlencode(params)}" if params else ""
+            return f"https://www.bilibili.com/video/BV{m.group(1)}{suffix}"
+        if re.fullmatch(r"/list/(?:watchlater|ml\d+|\d+)/?", path, re.I):
+            bvid = (qs.get("bvid") or [""])[0]
+            m = re.fullmatch(r"[Bb][Vv]([0-9A-Za-z]{10})", bvid)
+            if m:
+                params = _bili_params(qs)
+                suffix = f"?{urllib.parse.urlencode(params)}" if params else ""
+                return f"https://www.bilibili.com/video/BV{m.group(1)}{suffix}"
+        return url
+    if host == "player.bilibili.com":
+        if path.lower() in ("/player.html", "/blackboard/html5mobileplayer.html"):
+            bvid = (qs.get("bvid") or [""])[0]
+            m = re.fullmatch(r"[Bb][Vv]([0-9A-Za-z]{10})", bvid)
+            if m:
+                bv = f"BV{m.group(1)}"
+                params = _bili_params(qs, allow_page_alias=True)
+                if any(k in ("cid", "episodeId") for k, _ in params):
+                    q = urllib.parse.urlencode([("bvid", bv), *params])
+                    return f"https://player.bilibili.com/player.html?{q}"
+                suffix = f"?{urllib.parse.urlencode(params)}" if params else ""
+                return f"https://www.bilibili.com/video/{bv}{suffix}"
+        return url
+
+    # YouTube：仅播放域名的白名单播放路径读 ?v=，外加 shorts/embed/live/v/youtu.be 与站内 attribution_link
+    # 明确排除 /embed/videoseries（播放列表）与 /embed/live_stream（频道直播）两个 11 位保留路径
+    if host in ("youtu.be", "www.youtu.be"):
+        m = re.fullmatch(r"/([\w-]{11})/?", path)
+        if m:
+            return f"https://www.youtube.com/watch?v={m.group(1)}"
+        return url
+    if host in _YT_HOSTS:
+        pl = path.lower()
+        if pl in _YT_V_PATHS:
+            v = (qs.get("v") or [""])[0]
+            if re.fullmatch(r"[\w-]{11}", v):
+                return f"https://www.youtube.com/watch?v={v}"
+        if pl in ("/attribution_link", "/attribution_link/"):
+            inner = (qs.get("u") or [""])[0].strip()
+            if inner.startswith("/") and not inner.startswith("//"):
+                inner_path = urllib.parse.urlparse(inner).path.lower()
+                if inner_path not in ("/attribution_link", "/attribution_link/"):
+                    resolved = canonical("https://www.youtube.com" + inner)
+                    if resolved.startswith("https://www.youtube.com/watch?v="):
+                        return resolved
+            return url
+        m = re.fullmatch(r"/(shorts|embed|live|v)/([\w-]{11})/?", path, re.I)
+        if m and not (m.group(1).lower() == "embed" and m.group(2).lower() in _YT_EMBED_RESERVED):
+            return f"https://www.youtube.com/watch?v={m.group(2)}"
+        return url
+
+    # 抖音：仅播放域名（不含 api./creator.）与 open.douyin.com/player/video，真实 ID ≥ 15 位
+    if host in _DOUYIN_HOSTS:
+        m = re.search(r"/(?:video|shipin)/(\d{15,})(?:\.html)?(?:/|$)", path)
         if m:
             return f"https://www.douyin.com/video/{m.group(1)}"
+        mid = (qs.get("modal_id") or [""])[0]
+        if re.fullmatch(r"\d{15,}", mid):
+            return f"https://www.douyin.com/video/{mid}"
+        return url
+    if host == "open.douyin.com":
+        if path.lower() in ("/player/video", "/player/video/"):
+            vid = (qs.get("vid") or [""])[0]
+            if re.fullmatch(r"\d{15,}", vid):
+                return f"https://www.douyin.com/video/{vid}"
+        return url
+
+    # 优酷：覆盖 PC(/v_show/)、移动(/video/、/alipay_video/)与 player，保留 Base64 末尾 ==（兼容 %3D）
+    if host in _YOUKU_HOSTS:
+        unquoted = urllib.parse.unquote(path)
+        m = re.search(r"/(?:v_show|video|alipay_video)/id_([A-Za-z0-9_=]+)(?:\.html)?(?:/|$)", unquoted)
+        if m:
+            return f"https://v.youku.com/v_show/id_{m.group(1)}.html"
+        return url
+    if host == "player.youku.com":
+        unquoted = urllib.parse.unquote(path)
+        m = re.fullmatch(r"/embed/([A-Za-z0-9_=]+)/?", unquoted)
+        if m:
+            return f"https://v.youku.com/v_show/id_{m.group(1)}.html"
+        return url
+
+    # AcFun：仅视频页 /v/ac<id>、/player/ac<id>、/v/?ac=<id>（不动文章 /a/ 与分 P _2）
+    if host in _ACFUN_HOSTS:
+        m = re.fullmatch(r"/(?:v|player)/ac(\d+)/?", path)
+        if m:
+            return f"https://www.acfun.cn/v/ac{m.group(1)}"
+        if path in ("/v", "/v/"):
+            ac = (qs.get("ac") or [""])[0]
+            if re.fullmatch(r"\d+", ac):
+                return f"https://www.acfun.cn/v/ac{ac}"
+        return url
+
+    # Dailymotion / dai.ly（排除 api.dailymotion.com；播放器支持 /player.html 与 /player/<player_id>.html）
+    if host in ("dai.ly", "www.dai.ly"):
+        m = re.fullmatch(r"/([0-9A-Za-z]+)/?", path)
+        if m:
+            return f"https://www.dailymotion.com/video/{m.group(1)}"
+        return url
+    if host in _DM_HOSTS:
+        m = re.match(r"^/(?:embed/|[a-z]{2}(?:-[a-z]{2})?/)?video/([0-9A-Za-z]+)(?:[_/]|$)", path, re.I)
+        if m:
+            return f"https://www.dailymotion.com/video/{m.group(1)}"
+        if _DM_PLAYER_PATH_RE.fullmatch(path):
+            vid = (qs.get("video") or [""])[0]
+            if re.fullmatch(r"[0-9A-Za-z]+", vid):
+                return f"https://www.dailymotion.com/video/{vid}"
+        return url
+    if host == "geo.dailymotion.com":
+        if _DM_PLAYER_PATH_RE.fullmatch(path):
+            vid = (qs.get("video") or [""])[0]
+            if re.fullmatch(r"[0-9A-Za-z]+", vid):
+                return f"https://www.dailymotion.com/video/{vid}"
+        return url
+
+    # 数英：项目案例页（兼容无 .html 写法）
+    if host in _DIGITALING_HOSTS:
+        m = re.fullmatch(r"/projects/(\d+)(?:\.html)?/?", path)
+        if m:
+            return f"https://www.digitaling.com/projects/{m.group(1)}.html"
+        return url
+
+    # 爱奇艺：单条视频页 v_ / w_（不动专辑 a_）
+    if host in _IQIYI_HOSTS:
+        m = re.fullmatch(r"/([vw]_[0-9A-Za-z]+)\.html/?", path)
+        if m:
+            return f"https://www.iqiyi.com/{m.group(1)}.html"
+        return url
+
+    # 腾讯视频：PC page/cover/iframe + 移动端严格限白名单播放路径（绝不吃 search.html 等非播放页）
+    if host in ("v.qq.com", "m.v.qq.com"):
+        m = re.fullmatch(r"/x/page/([0-9A-Za-z]{11})\.html/?", path)
+        if m:
+            return f"https://v.qq.com/x/page/{m.group(1)}.html"
+        m = re.fullmatch(r"/x/cover/([0-9A-Za-z]+)/([0-9A-Za-z]{11})\.html/?", path)
+        if m:
+            return f"https://v.qq.com/x/cover/{m.group(1)}/{m.group(2)}.html"
+        if path.startswith("/txp/iframe/player.html"):
+            vid = (qs.get("vid") or [""])[0]
+            if re.fullmatch(r"[0-9A-Za-z]{11}", vid):
+                return f"https://v.qq.com/x/page/{vid}.html"
+        if host == "m.v.qq.com" and path.lower() in _QQ_MOBILE_PLAY_PATHS:
+            vid = (qs.get("vid") or [""])[0]
+            if re.fullmatch(r"[0-9A-Za-z]{11}", vid):
+                cid = (qs.get("cid") or [""])[0]
+                if re.fullmatch(r"[0-9A-Za-z]+", cid):
+                    return f"https://v.qq.com/x/cover/{cid}/{vid}.html"
+                return f"https://v.qq.com/x/page/{vid}.html"
+        return url
+
+    # 新片场：作品页 /a<id>
+    if host in _XPC_HOSTS:
+        m = re.fullmatch(r"/a(\d+)/?", path)
+        if m:
+            return f"https://www.xinpianchang.com/a{m.group(1)}"
+        return url
+
+    # Vimeo：仅公开单视频页（不含 api.vimeo.com），严禁丢弃未公开视频的 hash 令牌（/id/hash 或 ?h= / ?H=）
+    if host in _VIMEO_HOSTS or host == "player.vimeo.com":
+        if any(k.lower() == "h" for k in qs):
+            return url
+        if host == "player.vimeo.com":
+            m = re.fullmatch(r"/video/(\d+)/?", path)
+        else:
+            m = re.fullmatch(
+                r"/(?:channels/[^/]+/|groups/[^/]+/videos/|(?:album|showcase)/\d+/video/|ondemand/[^/]+/)?(\d+)/?",
+                path,
+            )
+        if m:
+            return f"https://vimeo.com/{m.group(1)}"
+        return url
+
+    # 海外广告库：仅裸域与 www.，统一裸域到 www.，仅清已知追踪参数（含必应 msclkid）、锚点与末尾斜杠
+    if host in _AD_LIB_DOMAINS or host.removeprefix("www.") in _AD_LIB_DOMAINS:
+        canon_host = f"www.{host}" if host in _AD_LIB_DOMAINS else host
+        kept = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+                if k.lower() not in _TRACKING_PARAMS and not k.lower().startswith("utm_")]
+        clean_path = path.rstrip("/") or "/"
+        query = urllib.parse.urlencode(kept)
+        return urllib.parse.urlunparse(("https", canon_host, clean_path, "", query, ""))
+
     return url
+
+
+def _vid_of(url: str) -> str:
+    """从规范化后的视频 URL 提取干净的视频 ID（不含查询串/锚点/.html，可用于下载文件名）。
+
+    B 站分集（p>=2 / cid / episodeId）会附加 _p2 / _c<cid> / _ep<id> 后缀，防止同 BV 不同分集下载撞名；
+    Vimeo 未公开视频取数字视频 ID，不把私密 hash 写进文件名。
+    """
+    try:
+        u = urllib.parse.urlparse(url)
+        host = (u.hostname or "").lower().removesuffix(".")
+    except ValueError:
+        return hashlib.sha1(str(url).encode()).hexdigest()[:12]
+    path = u.path
+    qs = urllib.parse.parse_qs(u.query)
+    if host in _BILI_HOSTS or host == "player.bilibili.com":
+        bv = None
+        m = re.search(r"(?<![0-9A-Za-z])[Bb][Vv]([0-9A-Za-z]{10})(?![0-9A-Za-z])", path)
+        if m:
+            bv = f"BV{m.group(1)}"
+        else:
+            bvid = (qs.get("bvid") or [""])[0]
+            m = re.fullmatch(r"[Bb][Vv]([0-9A-Za-z]{10})", bvid)
+            if m:
+                bv = f"BV{m.group(1)}"
+        if bv:
+            tags = {"cid": "c", "episodeId": "ep", "p": "p"}
+            params = _bili_params(qs, allow_page_alias=host == "player.bilibili.com")
+            suffix = "".join(f"_{tags[k]}{val}" for k, val in params)
+            return bv + suffix
+    if host in _YT_HOSTS:
+        v = (qs.get("v") or [""])[0]
+        if re.fullmatch(r"[\w-]{11}", v):
+            return v
+    if host in _YOUKU_HOSTS:
+        m = re.search(r"/id_([A-Za-z0-9_=]+)(?:\.html)?(?:/|$)", urllib.parse.unquote(path))
+        if m:
+            return m.group(1)
+    if host in _VIMEO_HOSTS or host == "player.vimeo.com":
+        m = re.search(r"/(?:video/|videos/)?(\d+)(?:/|$)", path)
+        if m:
+            return m.group(1)
+    seg = path.rstrip("/").rsplit("/", 1)[-1]
+    seg = re.sub(r"\.html?$", "", seg, flags=re.I)
+    return seg or hashlib.sha1(url.encode()).hexdigest()[:12]
 
 
 # ---------------- 各站自有搜索接口 ----------------
@@ -837,8 +1231,10 @@ _direct.headers.update({"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;
 
 def search_youku(query: str, limit: int = 8) -> list[dict]:
     """优酷搜索接口：收录大量电视广告（卫视/央视播出版）。"""
-    j = _direct.get("https://search.youku.com/api/search", params={"keyword": query, "pg": 1},
-                    timeout=15).json()
+    r = _direct.get("https://search.youku.com/api/search", params={"keyword": query, "pg": 1},
+                    timeout=15)
+    r.raise_for_status()
+    j = r.json()
     out = []
     for comp in j.get("pageComponentList") or []:
         for block in (comp.get("componentMap") or {}).values():
@@ -869,8 +1265,9 @@ def _acfun_title(log: str) -> str | None:
 
 
 def search_acfun(query: str, limit: int = 8) -> list[dict]:
-    t = _direct.get("https://www.acfun.cn/search", params={"keyword": query}, timeout=15).text
-    t = t.replace('\\"', '"').replace("\\/", "/")
+    r = _direct.get("https://www.acfun.cn/search", params={"keyword": query}, timeout=15)
+    r.raise_for_status()
+    t = r.text.replace('\\"', '"').replace("\\/", "/")
     return _parse_acfun(t, limit)
 
 
@@ -888,37 +1285,543 @@ def _parse_acfun(t: str, limit: int = 8) -> list[dict]:
     return out[:limit]
 
 
-def search_digitaling(query: str, limit: int = 8) -> list[dict]:
-    """数英：国内最大的广告案例库。返回的是案例页（含视频与创意说明），优先带视频的案例。"""
-    # 数英本身就是广告库，关键词里的“广告/TVC”等词反而会让结果变少
-    kw = " ".join(w for w in query.split()
-                  if not re.fullmatch(r"(广告片?|TVC|tvc|创意|短片|宣传片|视频|获奖)", w)) or query
-    t = _direct.get("https://www.digitaling.com/search/projects", params={"kw": kw}, timeout=15).text
-    out, seen = [], set()
-    pat = (r'<a href="(https://www\.digitaling\.com/projects/(\d+)\.html)"[^>]*class="thumb[^"]*">'
-           r'\s*<img src="([^"]*)" alt="([^"]*)"')  # 标题含 <em> 高亮，不能用 [^>]* 跨过去
-    for m in re.finditer(pat, t):
-        url, pid, img, title = m.groups()
-        if pid in seen:
-            continue
-        seen.add(pid)
-        has_video = "gicon_video" in t[m.end():m.end() + 300]
-        out.append(_video("数英", pid, url, re.sub(r"<[^>]+>", "", html.unescape(title)), "",
-                          None, None, img, "含视频" if has_video else "图文案例"))
-    out.sort(key=lambda v: v["description"] != "含视频")
-    return out[:limit]
-
-
 def search_dailymotion(query: str, limit: int = 8) -> list[dict]:
-    j = _direct.get("https://api.dailymotion.com/videos", params={
+    r = _direct.get("https://api.dailymotion.com/videos", params={
         "search": query, "limit": limit,
         "fields": "id,title,duration,views_total,thumbnail_480_url,owner.screenname,created_time"},
-        timeout=15).json()
+        timeout=15)
+    r.raise_for_status()
+    j = r.json()
     return [_video("Dailymotion", v["id"], f"https://www.dailymotion.com/video/{v['id']}", v["title"],
                    v.get("owner.screenname", ""), v.get("duration"), v.get("views_total"),
                    v.get("thumbnail_480_url", ""), "",
                    time.strftime("%Y-%m-%d", time.localtime(v["created_time"])) if v.get("created_time") else "")
             for v in j.get("list", [])]
+
+
+# ---------------- 专业广告案例与创意短片渠道（新片场 / 数英 / Stash & Motionographer / AOTW） ----------------
+_PRO_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+_PRO_TTL_FAST = 6 * 3600
+_PRO_TTL_CURATED = 24 * 3600
+_XPC_LOCK = threading.Lock()
+_xpc_last_ts = 0.0
+_DIG_LOCK = threading.Lock()
+_dig_last_ts = 0.0
+_digitaling_blocked_until = 0.0
+_WP_SEM = threading.Semaphore(3)
+_AOTW_SEM = threading.Semaphore(2)
+
+_PRO_GENERIC_WORD_RE = re.compile(
+    r"^(?:广告片?|商业广告|品牌广告|产品广告|宣传片|创意短片|短片|视频|创意|获奖案例|获奖|案例|实拍|拍摄|"
+    r"tvc|ad|ads|commercial|video|videos|film)$",
+    re.I,
+)
+_PRO_STRIP_SUFFIX_RE = re.compile(
+    r"(商业广告|品牌广告|产品广告|广告片|广告|宣传片|创意短片|短片|视频|获奖案例|TVC|tvc)(?=$|\s)",
+)
+
+
+def _pro_cache_dir():
+    return config.RUNS_DIR / "_pro_cache"
+
+
+def _pro_cache_get(ns: str, key: str, ttl: int):
+    if _cache_bypassed():
+        return None
+    fp = _pro_cache_dir() / f"{ns}_{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
+    try:
+        d = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if time.time() - d.get("t", 0) > ttl or "v" not in d:
+        return None
+    val = d["v"]
+    if isinstance(val, list):
+        return [dict(x) if isinstance(x, dict) else x for x in val]
+    if isinstance(val, dict):
+        return dict(val)
+    return val
+
+
+def _pro_cache_put(ns: str, key: str, value) -> None:
+    # 空列表多半是风控空壳页 / 详情全超时，不缓存，否则一次临时失败会让这个词 6~24 小时都是 0 条
+    if isinstance(value, list) and not value:
+        return
+    try:
+        cdir = _pro_cache_dir()
+        cdir.mkdir(parents=True, exist_ok=True)
+        fp = cdir / f"{ns}_{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
+        stored = [dict(x) if isinstance(x, dict) else x for x in value] if isinstance(value, list) else value
+        tmp = fp.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"t": time.time(), "v": stored}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(fp)
+    except OSError:
+        pass
+
+
+def _norm_https(url: str | None) -> str:
+    u = (url or "").strip()
+    if u.startswith("//") and not u.startswith("///"):
+        return "https:" + u
+    if u.startswith("http://") and any(d in u for d in ("xpccdn.com", "xinpianchang.com", "digitaling.com", "vimeocdn.com")):
+        return "https://" + u[7:]
+    return u
+
+
+def _polite_wait(host: str) -> None:
+    """对新片场与数英实施站点级最小请求间隔，防止并发突发请求触发空壳页或 WAF 403。"""
+    global _xpc_last_ts, _dig_last_ts
+    if "xinpianchang.com" in host and "mod-api" not in host:
+        with _XPC_LOCK:
+            gap = 0.85 - (time.time() - _xpc_last_ts)
+            if gap > 0:
+                time.sleep(gap)
+            _xpc_last_ts = time.time()
+    elif "digitaling.com" in host:
+        with _DIG_LOCK:
+            gap = 1.2 - (time.time() - _dig_last_ts)
+            if gap > 0:
+                time.sleep(gap)
+            _dig_last_ts = time.time()
+
+
+def _stateless_get(url: str, params: dict | None = None, timeout: float = 12.0,
+                   max_bytes: int = 3 * 1024 * 1024) -> str:
+    """无状态安全礼貌拉取（不累积跨页追踪 Cookie），统一委托 security.safe_get 逐跳执行公网 DNS 与对端套接口 IP 核验。"""
+    from . import security
+    req = requests.PreparedRequest()
+    req.prepare_url(url, params)
+    cur = req.url or url
+    headers = {"User-Agent": _PRO_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    _polite_wait(urllib.parse.urlparse(cur).netloc.lower())
+    final_url, status, _, body = security.safe_get(
+        cur, headers=headers, timeout=timeout, max_redirects=4, max_bytes=max_bytes,
+    )
+    if status >= 400:
+        resp = requests.Response()
+        resp.status_code = status
+        resp.url = final_url
+        raise requests.HTTPError(f"HTTP {status} for {urllib.parse.urlparse(final_url).netloc}", response=resp)
+    return body.decode("utf-8", errors="replace")
+
+
+def parse_xinpianchang_ssr(raw_html: str, limit: int = 8) -> list[dict]:
+    """解析新片场 /search Next.js RSC 流，兼容不同字段顺序并归一化封面与毫秒时长。"""
+    unesc = raw_html.replace('\\"', '"').replace("\\/", "/")
+    out, seen = [], set()
+    for aid in dict.fromkeys(re.findall(r'/a(\d{6,12})(?=["\'/?#<\s])', unesc)):
+        if aid in seen:
+            continue
+        pos = unesc.find(f'"id":{aid}')
+        if pos < 0:
+            pos = unesc.find(f"/a{aid}")
+        if pos < 0:
+            continue
+        chunk = unesc[max(0, pos - 350):min(len(unesc), pos + 1400)]
+        t_m = re.search(r'"title"\s*:\s*"([^"]{2,140})"', chunk) or re.search(r'alt="([^"]{2,140})"', chunk)
+        if not t_m:
+            continue
+        title = re.sub(r"<[^>]+>", "", html.unescape(t_m.group(1))).strip()
+        if not title or title in ("新片场", "作品", "发现"):
+            continue
+        cov_m = (
+            re.search(r'"cover"\s*:\s*"((?:https?:)?//[^"]+)"', chunk)
+            or re.search(r'src="((?:https?:)?//(?:oss-xpc|cs\.xinpianchang\.com)[^"]+)"', chunk)
+        )
+        dur_m = re.search(r'"duration"\s*:\s*(\d+)', chunk)
+        view_m = re.search(r'"count_view"\s*:\s*(\d+)', chunk) or re.search(r'"play_count"\s*:\s*(\d+)', chunk)
+        user_m = re.search(r'"username"\s*:\s*"([^"]{1,50})"', chunk)
+        pub_m = re.search(r'"publish_time"\s*:\s*(\d{9,13})', chunk)
+
+        dur = int(dur_m.group(1)) if dur_m else None
+        if dur and dur > 7200:
+            dur //= 1000
+        views = int(view_m.group(1)) if view_m else None
+        published = ""
+        if pub_m:
+            ts = int(pub_m.group(1))
+            if ts > 10_000_000_000:
+                ts //= 1000
+            published = time.strftime("%Y-%m-%d", time.localtime(ts))
+
+        seen.add(aid)
+        out.append(_video(
+            "新片场", f"a{aid}", f"https://www.xinpianchang.com/a{aid}",
+            title, user_m.group(1) if user_m else "新片场创作人",
+            dur, views, _norm_https(cov_m.group(1) if cov_m else ""),
+            "新片场商业短片/创作人作品", published,
+        ))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def search_xinpianchang(query: str, limit: int = 8) -> list[dict]:
+    """新片场公开 SSR 检索：直接解析 /search 作品列表，替代原 0 召回的必应站内代搜。"""
+    kw = re.sub(r"\s+", " ", (query or "").strip())
+    if not kw:
+        return []
+    cached = _pro_cache_get("xpc", kw, ttl=_PRO_TTL_FAST)
+    if cached is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = "xpc_ssr"
+        return cached[:limit]
+    raw_html = _stateless_get("https://www.xinpianchang.com/search", params={"kw": kw}, timeout=12)
+    items = parse_xinpianchang_ssr(raw_html, limit=max(limit, 12))
+    _pro_cache_put("xpc", kw, items)
+    _CALL_META.backend = "xpc_ssr"
+    return [dict(x) for x in items[:limit]]
+
+
+def resolve_xinpianchang_mp4(url: str, max_height: int = 720) -> dict:
+    """从新片场公开作品页提取播放器 vid/appKey 并获取免登录 720p/360p MP4 直链。
+    严格遵守平台权限边界：仅使用公开 progressive 非空直链，不绕过 1080p/4K 登录门禁。"""
+    u = canonical(url)
+    m = re.fullmatch(r"https://www\.xinpianchang\.com/a(\d+)", u or "")
+    if not m:
+        return {"ok": False, "error": "不是有效的新片场作品页地址"}
+    ck = f"{m.group(1)}|{max_height}"
+    cached = _pro_cache_get("xpc_mp4", ck, ttl=1800)
+    if isinstance(cached, dict) and cached.get("ok") and cached.get("src"):
+        return cached
+    try:
+        page_html = _stateless_get(u, timeout=10)
+        unesc = page_html.replace('\\"', '"').replace("\\/", "/")
+        vids = re.findall(r'"vid"\s*:\s*"([A-Za-z0-9_-]{6,40})"', unesc)
+        keys = re.findall(r'"appKey"\s*:\s*"([A-Za-z0-9_-]{8,40})"', unesc)
+        if not vids or not keys:
+            return {"ok": False, "error": "页面未公开播放器凭证（可能需登录或仅图文作品）"}
+        media_txt = _stateless_get(
+            f"https://mod-api.xinpianchang.com/mod/api/v2/media/{vids[0]}",
+            params={"appKey": keys[0]}, timeout=8, max_bytes=512 * 1024,
+        )
+        from . import security
+        data = (json.loads(media_txt).get("data") or {})
+        prog = ((data.get("resource") or {}).get("progressive")) or []
+        playable = []
+        for item in prog:
+            mp4_url = _norm_https(item.get("url"))
+            if not mp4_url or not mp4_url.startswith(("https://", "http://")):
+                continue  # 1080p/4K 在免登态下 url 为空，直接跳过
+            mp4_host = (urllib.parse.urlparse(mp4_url).hostname or "").lower().rstrip(".")
+            if not (mp4_host == "xinpianchang.com" or mp4_host.endswith((".xinpianchang.com", ".xpccdn.com"))):
+                continue
+            try:
+                security.check_public_url(mp4_url)
+            except security.UnsafeURL:
+                continue
+            playable.append({
+                "url": mp4_url,
+                "height": int(item.get("height") or 0),
+                "width": int(item.get("width") or 0),
+                "profile": item.get("profile") or "",
+            })
+        if not playable:
+            return {"ok": False, "error": "该作品未开放免登预览流"}
+        under_cap = [x for x in playable if 0 < x["height"] <= max_height]
+        chosen = (max(under_cap, key=lambda x: x["height"])
+                  if under_cap else min(playable, key=lambda x: x["height"] or 9999))
+        dur = data.get("duration")
+        if isinstance(dur, int) and dur > 7200:
+            dur //= 1000
+        res = {
+            "ok": True,
+            "src": chosen["url"],
+            "height": chosen["height"],
+            "width": chosen["width"],
+            "profile": chosen["profile"],
+            "duration": dur,
+        }
+        _pro_cache_put("xpc_mp4", ck, res)
+        return dict(res)
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+def _digitaling_tokens(query: str) -> list[str]:
+    """数英 /search/projects 对多词空格整串子串匹配极易返回 0 条；剥离广告泛词后提取最多 2 个核心词。"""
+    cleaned = _PRO_STRIP_SUFFIX_RE.sub(" ", (query or "").strip())
+    raw_tokens = [w.strip() for w in re.split(r"[\s/|+、，,]+", cleaned) if w.strip()]
+    core = [w for w in raw_tokens if not _PRO_GENERIC_WORD_RE.fullmatch(w) and len(w) >= 2]
+    if not core:
+        fallback = [w.strip() for w in re.split(r"[\s/|+、，,]+", (query or "").strip())
+                    if w.strip() and not _PRO_GENERIC_WORD_RE.fullmatch(w)]
+        core = fallback or ([query.strip()] if (query or "").strip() else [])
+    return list(dict.fromkeys(core))[:2]
+
+
+def search_digitaling(query: str, limit: int = 8) -> list[dict]:
+    """数英：国内品牌营销与 TVC 案例库。按核心词检索、补齐 https 封面、优先含视频案例，带 403/429 冷却保护。"""
+    global _digitaling_blocked_until
+    tokens = _digitaling_tokens(query)
+    if not tokens:
+        return []
+    ck = "|".join(tokens)
+    cached = _pro_cache_get("dig2", ck, ttl=_PRO_TTL_CURATED)
+    if cached is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = "digitaling_v2"
+        return cached[:limit]
+    if time.time() < _digitaling_blocked_until:
+        raise RuntimeError("数英网触发访问频控冷却中，已暂缓请求")
+
+    pat = (r'<a href="(https://www\.digitaling\.com/projects/(\d+)\.html)"[^>]*class="thumb[^"]*">'
+           r'\s*<img src="([^"]*)" alt="([^"]*)"')
+    out, seen = [], set()
+    for tok in tokens:
+        try:
+            t = _stateless_get("https://www.digitaling.com/search/projects", params={"kw": tok}, timeout=15)
+        except requests.HTTPError as e:
+            sc = getattr(e.response, "status_code", None)
+            if sc in (403, 429):
+                _digitaling_blocked_until = time.time() + 600
+                raise
+            if out:
+                break
+            raise
+        except Exception:
+            if out:
+                break
+            raise
+        matches = list(re.finditer(pat, t))
+        for idx, m in enumerate(matches):
+            url, pid, img, title = m.groups()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            end_bound = min(m.end() + 320, matches[idx + 1].start() if idx + 1 < len(matches) else len(t))
+            has_video = "gicon_video" in t[m.end():end_bound]
+            out.append(_video(
+                "数英", pid, url,
+                re.sub(r"<[^>]+>", "", html.unescape(title)).strip(), "",
+                None, None, _norm_https(img),
+                "含视频" if has_video else "图文案例",
+            ))
+    out.sort(key=lambda v: v["description"] != "含视频")
+    _pro_cache_put("dig2", ck, out[:20])
+    _CALL_META.backend = "digitaling_v2"
+    return [dict(x) for x in out[:limit]]
+
+
+def _vimeo_oembed(vimeo_id: str) -> dict | None:
+    cached = _pro_cache_get("voe", vimeo_id, ttl=_PRO_TTL_CURATED)
+    if cached is not None:
+        return cached or None
+    try:
+        txt = _stateless_get(
+            "https://vimeo.com/api/oembed.json",
+            params={"url": f"https://vimeo.com/{vimeo_id}"},
+            timeout=6, max_bytes=256 * 1024,
+        )
+        j = json.loads(txt)
+        if not j.get("title"):
+            _pro_cache_put("voe", vimeo_id, {})
+            return None
+        info = {
+            "title": j.get("title"),
+            "author_name": j.get("author_name") or "",
+            "duration": j.get("duration"),
+            "thumbnail_url": _norm_https(j.get("thumbnail_url")),
+        }
+        _pro_cache_put("voe", vimeo_id, info)
+        return info
+    except Exception:
+        return None
+
+
+def parse_wp_curated_posts(posts: list[dict], site_label: str, enrich_vimeo: bool = True) -> list[dict]:
+    """从 Stash Media / Motionographer 的 WordPress REST 文章中提取内嵌 Vimeo / YouTube 短片。"""
+    out, seen = [], set()
+    for p in posts:
+        content = (p.get("content") or {}).get("rendered") or ""
+        post_title = html.unescape(re.sub(r"<[^>]+>", "", (p.get("title") or {}).get("rendered") or "")).strip()
+        excerpt = html.unescape(re.sub(r"<[^>]+>", "", (p.get("excerpt") or {}).get("rendered") or "")).strip()[:200]
+        pub_date = (p.get("date") or "")[:10]
+        imgs = re.findall(r'<img[^>]+src="([^"]+)"', content)
+        fallback_img = _norm_https(imgs[0].replace("&#038;", "&")) if imgs else ""
+
+        vimeos = list(dict.fromkeys(re.findall(r'(?:player\.)?vimeo\.com/(?:video/)?(\d{7,11})', content)))
+        yts = list(dict.fromkeys(re.findall(r'(?:youtube\.com/(?:watch\?v=|embed/)|youtu\.be/)([\w-]{11})', content)))
+
+        for vid in vimeos[:2]:
+            u = f"https://vimeo.com/{vid}"
+            if u in seen:
+                continue
+            seen.add(u)
+            oe = _vimeo_oembed(vid) if enrich_vimeo else None
+            if enrich_vimeo and oe is None:
+                continue  # 私密或已删除视频不入候选池
+            out.append(_video(
+                "Vimeo", vid, u,
+                (oe.get("title") if oe else None) or post_title,
+                (oe.get("author_name") if oe else None) or site_label,
+                oe.get("duration") if oe else None,
+                None,
+                (oe.get("thumbnail_url") if oe else None) or fallback_img,
+                f"[{site_label} 精选] {post_title} — {excerpt}".strip(" —"),
+                pub_date,
+            ))
+        for yid in yts[:2]:
+            if yid in _YT_EMBED_RESERVED:
+                continue
+            u = f"https://www.youtube.com/watch?v={yid}"
+            if u in seen:
+                continue
+            seen.add(u)
+            out.append(_video(
+                "YouTube", yid, u,
+                post_title, site_label, None, None,
+                f"https://i.ytimg.com/vi/{yid}/hqdefault.jpg",
+                f"[{site_label} 精选] {excerpt}".strip(),
+                pub_date,
+            ))
+    return out
+
+
+def _stash_motion_kw(raw_kw: str) -> str:
+    """将冗长英文拆词收敛为适合 Stash / Motionographer WP 全文检索的核心词，避免泛词导致 0 命中。"""
+    cleaned = re.sub(
+        r"\b(?:ads?|commercials?|tvc|videos?|spots?|films?|product|brand|official|"
+        r"high[-\s]speed|freeze[-\s]dried|instant|specialty)\b",
+        " ", raw_kw, flags=re.I,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned if len(cleaned) >= 2 else raw_kw
+
+
+def search_stash_motion(query: str, limit: int = 8) -> list[dict]:
+    """Stash Media + Motionographer 策展库：公开 WP REST API 提取全球商业视效/品牌短片并富化 Vimeo 元数据。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    raw_kw = re.sub(r"\s+", " ", (query or "").strip())
+    if not raw_kw:
+        return []
+    kw = _stash_motion_kw(raw_kw)
+
+    cached = _pro_cache_get("stash_motion", kw, ttl=_PRO_TTL_CURATED)
+    if cached is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = "wp_oembed"
+        return cached[:limit]
+
+    sites = (
+        ("Stash Media", "https://www.stashmedia.tv/wp-json/wp/v2/posts"),
+        ("Motionographer", "https://motionographer.com/wp-json/wp/v2/posts"),
+    )
+
+    def run_once(q_str: str) -> tuple[list[dict], Exception | None]:
+        items, seen_u = [], set()
+        err: Exception | None = None
+
+        def fetch_site(label: str, ep: str) -> list[dict]:
+            with _WP_SEM:
+                txt = _stateless_get(ep, params={"search": q_str, "per_page": 5}, timeout=10)
+            return parse_wp_curated_posts(json.loads(txt), label, enrich_vimeo=True)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = {pool.submit(fetch_site, lbl, ep): lbl for lbl, ep in sites}
+            for fut in as_completed(futs):
+                try:
+                    for v in fut.result():
+                        cu = canonical(v["url"])
+                        if cu not in seen_u:
+                            seen_u.add(cu)
+                            items.append(v)
+                except Exception as e:
+                    err = e
+        return items, err
+
+    out, last_err = run_once(kw)
+    # 若多词小写品类短语（无大写专有品牌词）因修饰词过严返回 0 条，退回首个核心品类词补查一次
+    words = kw.split()
+    if not out and last_err is None and len(words) >= 2 and kw == kw.lower() and len(words[0]) >= 4:
+        out, last_err = run_once(words[0])
+    if not out and last_err is not None:
+        raise last_err
+    _pro_cache_put("stash_motion", kw, out[:16])
+    _CALL_META.backend = "wp_oembed"
+    return [dict(x) for x in out[:limit]]
+
+
+def parse_aotw_campaign_detail(campaign_url: str, raw_html: str) -> dict | None:
+    """解析 Ads of the World 公开战役详情页，仅提取含内嵌 YouTube / Vimeo 的视频广告案例。"""
+    t_m = re.search(r"<title>(.*?)</title>", raw_html, re.S)
+    title = html.unescape(t_m.group(1).split("•")[0].strip()) if t_m else ""
+    og_img = re.search(r'property="og:image"\s+content="([^"]+)"', raw_html)
+    og_desc = re.search(r'property="og:description"\s+content="([^"]+)"', raw_html)
+    agency_m = re.search(r'href="/agencies/[^"]+"[^>]*>([^<]{2,60})<', raw_html)
+
+    vimeos = list(dict.fromkeys(re.findall(r'(?:player\.)?vimeo\.com/(?:video/)?(\d{7,11})', raw_html)))
+    yts = [y for y in dict.fromkeys(re.findall(r'(?:youtube\.com/(?:watch\?v=|embed/)|youtu\.be/)([\w-]{11})', raw_html))
+           if y not in _YT_EMBED_RESERVED]
+    if not vimeos and not yts:
+        return None  # 纯平面/海报案例不混入视频推荐池
+
+    channel = html.unescape(agency_m.group(1).strip()) if agency_m else "Ads of the World"
+    desc = html.unescape(og_desc.group(1).strip())[:200] if og_desc else "Ads of the World 全球广告案例"
+    if yts:
+        yid = yts[0]
+        return _video(
+            "Ads of the World", yid, f"https://www.youtube.com/watch?v={yid}",
+            title or yid, channel, None, None,
+            _norm_https(og_img.group(1)) if og_img else f"https://i.ytimg.com/vi/{yid}/hqdefault.jpg",
+            f"{desc}（案例页：{campaign_url}）",
+        )
+    vid = vimeos[0]
+    oe = _vimeo_oembed(vid)
+    if oe is None:
+        return None
+    return _video(
+        "Ads of the World", vid, f"https://vimeo.com/{vid}",
+        title or oe.get("title") or vid,
+        channel or oe.get("author_name") or "Ads of the World",
+        oe.get("duration"), None,
+        oe.get("thumbnail_url") or (_norm_https(og_img.group(1)) if og_img else ""),
+        f"{desc}（案例页：{campaign_url}）",
+    )
+
+
+def search_adsoftheworld(query: str, limit: int = 6) -> list[dict]:
+    """Ads of the World 公开战役库直连检索（替代原 0 召回的必应代搜，默认关闭供按需启用）。"""
+    from concurrent.futures import ThreadPoolExecutor
+    kw = re.sub(r"\b(?:ad|ads|commercial|tvc|video|videos)\b", " ", (query or ""), flags=re.I)
+    kw = re.sub(r"\s+", " ", kw).strip() or (query or "").strip()
+    if not kw:
+        return []
+    cached = _pro_cache_get("aotw2", kw, ttl=_PRO_TTL_CURATED)
+    if cached is not None:
+        _CALL_META.cache_hit = True
+        _CALL_META.backend = "aotw_direct"
+        return cached[:limit]
+
+    with _AOTW_SEM:
+        listing = _stateless_get("https://www.adsoftheworld.com/campaigns", params={"search": kw}, timeout=12)
+    slugs = list(dict.fromkeys(re.findall(
+        r'href="((?:https://www\.adsoftheworld\.com)?/campaigns/[a-z0-9-]{5,120})"', listing
+    )))
+    urls = [
+        s if s.startswith("http") else f"https://www.adsoftheworld.com{s}"
+        for s in slugs
+        if not any(x in s for x in ("/campaigns/new", "/campaigns/popular", "/campaigns/highlighted"))
+    ][:min(max(limit, 4), 6)]
+
+    def fetch_one(u: str) -> dict | None:
+        try:
+            with _AOTW_SEM:
+                dt = _stateless_get(u, timeout=10)
+            return parse_aotw_campaign_detail(u, dt)
+        except Exception:
+            return None
+
+    out, seen = [], set()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for item in pool.map(fetch_one, urls):
+            if item and item["url"] not in seen:
+                seen.add(item["url"])
+                out.append(item)
+    _pro_cache_put("aotw2", kw, out)
+    _CALL_META.backend = "aotw_direct"
+    return [dict(x) for x in out[:limit]]
 
 
 # 借必应定向检索的站点：(站点域名, 关键词后缀, 必应站点)
@@ -942,10 +1845,10 @@ SOURCES = {
     "web_intl": (search_web_intl, ("en",), "全网视频（海外）", "海外视频"),
     # 广告案例库
     "digitaling": (search_digitaling, ("zh",), "数英", "广告案例库"),
-    "xinpianchang": (_site("xinpianchang.com", ("新片场",)), ("zh",), "新片场", "广告案例库"),
+    "xinpianchang": (search_xinpianchang, ("zh",), "新片场", "广告案例库"),
+    "stash_motion": (search_stash_motion, ("en",), "Stash & Motionographer", "广告案例库"),
     "ispot": (_site("ispot.tv", ("ispot tv spot",), "www.bing.com"), ("en",), "iSpot.tv", "广告案例库"),
-    "adsoftheworld": (_site("adsoftheworld.com", ("ads of the world",), "www.bing.com"), ("en",),
-                      "Ads of the World", "广告案例库"),
+    "adsoftheworld": (search_adsoftheworld, ("en",), "Ads of the World", "广告案例库"),
     "adweek": (_site("adweek.com", ("adweek video", "adweek"), "www.bing.com"), ("en",), "Adweek", "广告案例库"),
     "culturepub": (_site("culturepub.fr", ("culturepub",), "www.bing.com"), ("en",), "CulturePub", "广告案例库"),
     # 投放侧广告库：看竞品正在投什么

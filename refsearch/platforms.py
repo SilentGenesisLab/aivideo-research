@@ -40,7 +40,10 @@ PLATFORMS = [
      "url": lambda q: f"https://www.bing.com/search?q=site%3Aadquan.com+{quote_plus(q)}"},
     {"name": "Ads of the World", "fetch": SOURCES["adsoftheworld"][0], "kind": "creative", "lang": "en",
      "learn": "全球广告案例库，按品类看国外同类片怎么拍",
-     "url": lambda q: f"https://www.bing.com/search?q=site%3Aadsoftheworld.com+{quote_plus(q)}"},
+     "url": lambda q: f"https://www.adsoftheworld.com/campaigns?search={quote_plus(q)}"},
+    {"name": "Stash & Motionographer", "fetch": SOURCES["stash_motion"][0], "kind": "creative", "lang": "en",
+     "learn": "全球商业视效、三维产品片与动态设计策展社区，看高端镜头与质感表达",
+     "url": lambda q: f"https://www.stashmedia.tv/?s={quote_plus(q)}"},
     {"name": "戛纳狮子奖 / 获奖作品", "fetch": _cannes, "kind": "creative", "lang": "en",
      "learn": "行业顶级创意标杆，看创意高度与叙事手法",
      "url": lambda q: ("https://www.bing.com/videos/search?q="
@@ -82,16 +85,19 @@ PLATFORMS = [
     {"name": "Pinterest", "kind": "visual", "lang": "en",
      "learn": "做情绪板：色调、光影、产品摆拍",
      "url": lambda q: f"https://www.pinterest.com/search/pins/?q={quote_plus(q)}"},
-    {"name": "花瓣", "fetch": _huaban, "kind": "visual", "lang": "zh",
-     "learn": "中文情绪板与视觉参考",
+    {"name": "花瓣", "kind": "visual", "lang": "zh",
+     "learn": "中文情绪板与视觉参考（花瓣公开搜索接口已关闭，跳转官方搜索页浏览）",
      "url": lambda q: f"https://huaban.com/search?q={quote(q)}"},
 ]
 
 KIND_NAMES = {"creative": "优秀创意（找“好”的标准）", "performance": "投放效果（找“有效”的标准）",
               "social": "用户真实反应", "visual": "视觉与镜头参考"}
 
-# 没有 access token 时 search_meta_ads 会渲染公开广告库页面取视频，两种模式都可直接抓
-next(p for p in PLATFORMS if p["name"] == "Meta 广告资料库")["fetch"] = searchers.search_meta_ads
+# 没有 access token 时 search_meta_ads 会渲染公开广告库页面取视频，两种模式都可直接抓；
+# 在线交互接口设 20s 槽位等待上限，浏览器繁忙时快速失败而不是挂死用户请求。
+next(p for p in PLATFORMS if p["name"] == "Meta 广告资料库")["fetch"] = (
+    lambda q, limit=8: searchers.search_meta_ads(q, limit, wait_timeout=20)
+)
 
 
 def platform_links(analysis: dict) -> list[dict]:

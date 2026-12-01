@@ -5,8 +5,13 @@
 secrets/
 .venv/
 runs/
+experiments/
+eval_baselines/
 __pycache__/
 *.pyc
+.pytest_cache/
+*.tmp
+.DS_Store
 server.log
 server.pid
 .git/

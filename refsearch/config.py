@@ -1,8 +1,45 @@
 """配置：从 .env / 环境变量读取，不在代码里写死任何密钥。"""
 import os
+import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _env_int(name: str, default: int, lo: int = 1, hi: int | None = None) -> int:
+    """容错读取整数环境变量：空值、非法字符串或越界时打印告警并安全回退默认值，不拖崩启动。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        print(f"[config] 环境变量 {name}={raw!r} 不是有效整数，回退默认值 {default}", file=sys.stderr)
+        return default
+    if val < lo or (hi is not None and val > hi):
+        clamped = max(lo, min(hi, val) if hi is not None else val)
+        print(f"[config] 环境变量 {name}={val} 超出范围 [{lo}, {hi}]，已调整为 {clamped}", file=sys.stderr)
+        return clamped
+    return val
+
+
+def _env_float(name: str, default: float, lo: float = 0.0, hi: float | None = None) -> float:
+    """容错读取浮点环境变量：空值、非法字符串或越界时打印告警并安全回退默认值，不拖崩启动。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        print(f"[config] 环境变量 {name}={raw!r} 不是有效浮点数，回退默认值 {default}", file=sys.stderr)
+        return default
+    if val < lo or (hi is not None and val > hi):
+        clamped = max(lo, min(hi, val) if hi is not None else val)
+        print(f"[config] 环境变量 {name}={val} 超出范围 [{lo}, {hi}]，已调整为 {clamped}", file=sys.stderr)
+        return clamped
+    return val
 
 
 def _load_dotenv(path: Path) -> None:
@@ -30,6 +67,31 @@ DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.co
 # deepseek-flash 支持图片输入；deepseek-v4-pro 只支持文本
 VISION_MODEL = os.environ.get("VISION_MODEL", "deepseek-flash")
 TEXT_MODEL = os.environ.get("TEXT_MODEL", "deepseek-flash")
+# 单进程 DeepSeek 最大并发数（多进程部署时总并发为 进程数 × LLM_MAX_CONCURRENCY）
+LLM_MAX_CONCURRENCY = _env_int("LLM_MAX_CONCURRENCY", 8, lo=1, hi=64)
+
+
+class BrowserBusyError(TimeoutError):
+    """全进程无头浏览器并发槽位繁忙（等待超时），区别于渠道本身故障。"""
+
+
+# 一台小内存机器（961MB）开一个无头 Chromium 约占 300~500MB；
+# 抖音解析（resolve）、TikTok 关键词发现（discover）与 Meta 广告库抓取（searchers）共用此槽位。
+BROWSER_MAX_CONCURRENCY = _env_int("BROWSER_MAX_CONCURRENCY", 1, lo=1, hi=4)
+BROWSER_SEM = threading.BoundedSemaphore(BROWSER_MAX_CONCURRENCY)
+
+
+@contextmanager
+def browser_slot(timeout: float | None = None):
+    """获取全进程共享无头浏览器槽位；超时抛 BrowserBusyError。"""
+    acquired = BROWSER_SEM.acquire(timeout=timeout) if timeout is not None else BROWSER_SEM.acquire()
+    if not acquired:
+        raise BrowserBusyError(f"无头浏览器并发槽位繁忙（等待超过 {timeout}s）")
+    try:
+        yield
+    finally:
+        BROWSER_SEM.release()
+
 
 # 可选：已登录 B 站的 cookie 字符串（至少含 SESSDATA），可显著降低搜索风控
 BILIBILI_COOKIE = os.environ.get("BILIBILI_COOKIE", "")
@@ -181,6 +243,7 @@ def ffmpeg_path() -> str | None:
     except Exception:
         return None
 
+
 # ---------------- 区域出口（/discover 的 region 参数用） ----------------
 # 格式：sea=http://127.0.0.1:8900,eu=http://127.0.0.1:8901,...
 # 每条都是 tools/chain_proxy.py 起的本地链式代理（本机 → 韩国 SOCKS → 住宅代理）
@@ -195,3 +258,23 @@ def region_proxy(region: str, platform: str = "tiktok", download: bool = False) 
     """按区域选出口；该区域没配就回退到平台默认出口。"""
     return REGION_PROXY.get(region or "") or proxy_for(platform, download)
 
+
+# ---------------- Gemini 异步多模态视频理解与创意指纹（第一阶段默认 shadow 影子运行） ----------------
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_BASE_URL = (os.environ.get("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash").strip()
+GEMINI_PRICE_IN_PER_1M = _env_float("GEMINI_PRICE_IN_PER_1M", 0.75, lo=0.0, hi=100.0)
+GEMINI_PRICE_OUT_PER_1M = _env_float("GEMINI_PRICE_OUT_PER_1M", 3.75, lo=0.0, hi=200.0)
+
+_RAW_INSIGHT_MODE = (os.environ.get("VIDEO_INSIGHT_MODE") or "shadow").strip().lower()
+VIDEO_INSIGHT_MODE = _RAW_INSIGHT_MODE if _RAW_INSIGHT_MODE in ("off", "shadow", "assist") else "shadow"
+VIDEO_INSIGHT_TRIAL_TOKEN = os.environ.get("VIDEO_INSIGHT_TRIAL_TOKEN", "")
+VIDEO_INSIGHT_API_V1 = os.environ.get("VIDEO_INSIGHT_API_V1", "").strip() == "1"
+VIDEO_INSIGHT_WORKERS = _env_int("VIDEO_INSIGHT_WORKERS", 2, lo=1, hi=8)
+VIDEO_INSIGHT_CONCURRENCY = _env_int("VIDEO_INSIGHT_CONCURRENCY", 2, lo=1, hi=6)
+VIDEO_INSIGHT_MAX_PER_RUN = _env_int("VIDEO_INSIGHT_MAX_PER_RUN", 15, lo=1, hi=50)
+VIDEO_INSIGHT_RUN_BUDGET_USD = _env_float("VIDEO_INSIGHT_RUN_BUDGET_USD", 0.12, lo=0.0, hi=10.0)
+VIDEO_INSIGHT_DAILY_BUDGET_USD = _env_float("VIDEO_INSIGHT_DAILY_BUDGET_USD", 5.0, lo=0.0, hi=500.0)
+VIDEO_INSIGHT_STORYBOARD_SEC = _env_int("VIDEO_INSIGHT_STORYBOARD_SEC", 75, lo=30, hi=600)
+VIDEO_INSIGHT_CACHE_TTL_DAYS = _env_int("VIDEO_INSIGHT_CACHE_TTL_DAYS", 30, lo=1, hi=365)
+VIDEO_INSIGHT_THINKING_BUDGET = _env_int("VIDEO_INSIGHT_THINKING_BUDGET", 128, lo=0, hi=4096)

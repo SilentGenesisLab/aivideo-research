@@ -244,7 +244,10 @@ def main() -> int:
         if a.urls:
             urls = a.urls
         else:
-            urls = [v["url"] for v in sorted(vids, key=lambda v: v.get("score", 0), reverse=True)[:a.top]]
+            scored = [v for v in vids if not v.get("rank_fallback")]
+            urls = [v["url"] for v in sorted(
+                scored, key=lambda v: v.get("score") if v.get("score") is not None else -1,
+                reverse=True)[:a.top]]
         run_id, post = a.run_id, not a.no_post
     print(f"取 {len(urls)} 条 -> {STORE}")
     notes = [process(x, run_id, a.max_height) for x in urls]

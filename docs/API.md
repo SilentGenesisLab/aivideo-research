@@ -181,9 +181,9 @@ queued（排队）──▶ running（执行中）──▶ succeeded（成功�
 
 ```json
 [
-  {"key": "bilibili", "name": "B 站", "group": "国内视频", "languages": ["zh"]},
-  {"key": "youtube", "name": "YouTube", "group": "海外视频", "languages": ["en", "zh"]},
-  {"key": "digitaling", "name": "数英", "group": "广告案例库", "languages": ["zh"]}
+  {"key": "bilibili", "name": "B 站", "group": "国内视频", "languages": ["zh"], "default": true},
+  {"key": "youtube", "name": "YouTube", "group": "海外视频", "languages": ["en", "zh"], "default": true},
+  {"key": "gads", "name": "Google 广告透明度", "group": "广告案例库", "languages": ["en"], "default": false}
 ]
 ```
 
@@ -409,10 +409,14 @@ curl -X POST https://<服务地址>/api/v1/searches/upload -H "X-API-Key: $API_K
 字段说明：
 
 - `dimensions[].key`：`type` 类型定向（传了 `filters.types` 或 `filters.keywords` 才有，排在最前）、`category` 同品类、`competitor` 竞品、`emotion` 情绪主题、`structure` 结构形式、`award` 获奖标杆。
+- 查询参数 `include_fallback`（布尔，默认 `false`）：当部分 AI 评估批次超时或失败时，系统会在内部按名义配额上限保留降级条目（`rank_fallback: true, score: null`）。默认不返回降级条目并同步从 `stats.kept` 扣减，确保强类型客户端零破坏兼容；传 `?include_fallback=true` 可一并获取降级条目（降级总数见 `stats.rank_fallback`）。
+- `videos[].score`：AI 参考价值评分 `0~10`；仅 `include_fallback=true` 返回降级条目时为 `null`。
+- `videos[].rank_fallback`：`true` 表示该条因 AI 评估异常降级保留、未经过 AI 打分；默认接口输出中恒为 `false`。
 - `videos[].video_type`：AI 判断的视频类型，见 [5.1.1](#511-get-video-types)；旧结果可能为 `null`。
 - `videos[].reference` 是 AI 根据标题和简介推断的参考点，**没有看画面**，展示时建议注明“请看片核实”。
 - `videos[].embed_url` 为 `null` 表示该站不能直接内嵌，见 [第 6 节](#6-在你的页面里播放视频)。
 - `videos[].download` 为 `null` 表示没下载过。
+- `stats.stage_seconds`：分阶段耗时（`analyze` / `search` / `rank`，秒）；`stats.by_source`：逐渠道执行次数、报错数、零结果数、跳过数、缓存命中数、原始召回与入选统计。
 - `errors`：个别渠道检索失败的说明，不影响其他结果。
 
 ### 5.5.1 GET /runs/{run_id}/partial（中间结果）
@@ -504,7 +508,8 @@ curl -X POST https://<服务地址>/api/v1/searches/upload -H "X-API-Key: $API_K
 ]
 ```
 
-`direct=false` 的平台（Meta 广告资料库、巨量创意、小红书等）需要登录，只能打开 `search_url`。
+`direct=false` 的平台（巨量创意、小红书等）需要登录，只能打开 `search_url`。
+上游平台限流（如 Google 广告透明度 429 冷却）、非 2xx 响应或无头浏览器抓取失败/槽位繁忙时，本接口返回 `502 upstream_error` 并附带具体原因，不再静默返回空数组。
 
 ---
 
@@ -528,7 +533,7 @@ curl -X POST https://<服务地址>/api/v1/searches/upload -H "X-API-Key: $API_K
 ```
 
 常见用法：先调 `/library` 展示已有结果，不够时再 `POST /searches` 发起新检索，把新结果按 `url` 去重后追加。
-视频库是公开视频的索引，各调用方共享；不会返回别的调用方的检索 ID 和简报。
+视频库是公开视频的索引，各调用方共享；不会返回别的调用方的检索 ID 和简报。因 AI 评估异常降级保留的未评分条目（`rank_fallback: true`）默认不收录进视频库。
 
 ---
 
