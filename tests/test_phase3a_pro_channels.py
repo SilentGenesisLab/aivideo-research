@@ -414,6 +414,159 @@ class TestPhase3AProChannels(unittest.TestCase):
         self.assertTrue(links["Stash & Motionographer"]["direct"])
         self.assertFalse(links["花瓣"]["direct"])
 
+    def test_vimeo_oembed_negative_cache_4xx_vs_transient_and_ttl(self):
+        """PR-R2 验证 1：Vimeo oEmbed 对 401/403/404/410 写入 1h 负缓存消除重复串行重试，
+        对 429/5xx/超时绝不误写负缓存，且走海外专业源代理。"""
+        seen_proxies = []
+
+        def fake_safe_get_404(url, **kw):
+            seen_proxies.append(kw.get("proxies"))
+            return (url, 404, {}, b"Not Found")
+
+        with mock.patch.object(config, "proxy_for", return_value="socks5h://127.0.0.1:1080"), \
+             mock.patch.dict(config.PLATFORM_PROXY, {}, clear=True), \
+             mock.patch.object(security, "safe_get", side_effect=fake_safe_get_404) as m_sg:
+            self.assertIsNone(searchers._vimeo_oembed("404000001"))
+            self.assertEqual(m_sg.call_count, 1)
+            self.assertEqual(seen_proxies[0], {"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"})
+            # 1 小时内再次请求直接命中负缓存，不再发起网络请求
+            self.assertIsNone(searchers._vimeo_oembed("404000001"))
+            self.assertEqual(m_sg.call_count, 1)
+
+        # 负缓存 TTL 仅 1 小时（而非正缓存 24 小时）：超过 1 小时自动过期重试，而正缓存在 2 小时后仍有效
+        ok_body = json.dumps({
+            "title": "Public CGI Spot", "author_name": "StudioX",
+            "duration": 30, "thumbnail_url": "//i.vimeocdn.com/video/1_640.jpg",
+        }).encode("utf-8")
+        with mock.patch.object(security, "safe_get", return_value=("https://vimeo.com/api/oembed.json", 200, {}, ok_body)):
+            self.assertIsNotNone(searchers._vimeo_oembed("200000002"))
+
+        base_now = time.time()
+        with mock.patch.object(searchers.time, "time", return_value=base_now + 3700), \
+             mock.patch.object(security, "safe_get", return_value=("https://vimeo.com/api/oembed.json", 200, {}, ok_body)) as m_after_1h:
+            # 正缓存（24h）在 +3700s 仍直接命中，0 网络请求
+            hit_pos = searchers._vimeo_oembed("200000002")
+            self.assertEqual(hit_pos["duration"], 30)
+            self.assertEqual(m_after_1h.call_count, 0)
+            # 负缓存（1h）在 +3700s 已过期，重新请求并恢复为有效元数据
+            recovered = searchers._vimeo_oembed("404000001")
+            self.assertEqual(recovered["title"], "Public CGI Spot")
+            self.assertEqual(m_after_1h.call_count, 1)
+
+        # 502 / 429 / 网络超时属于临时异常，严禁写入负缓存
+        for status in (429, 502):
+            vid = f"500000{status}"
+            with mock.patch.object(security, "safe_get", return_value=("https://vimeo.com/api/oembed.json", status, {}, b"err")):
+                self.assertIsNone(searchers._vimeo_oembed(vid))
+            self.assertIsNone(searchers._pro_cache_get("voe", vid, ttl=86400, neg_ttl=3600))
+        with mock.patch.object(security, "safe_get", side_effect=requests.Timeout("proxy timeout")):
+            self.assertIsNone(searchers._vimeo_oembed("500000999"))
+        self.assertIsNone(searchers._pro_cache_get("voe", "500000999", ttl=86400, neg_ttl=3600))
+
+    def test_pro_youtube_batch_duration_enrichment_proxy_quota_and_uncapped_score(self):
+        """PR-R2 验证 2：配置 YOUTUBE_API_KEY 时，Stash 与 AOTW 内嵌 YouTube 批量调用 1 次 videos.list
+        （走 youtube 出口代理、记 1 单位配额、共享缓存），在 max_duration=90 下不再被误封顶 7 分。"""
+        wp_posts = json.dumps([
+            {
+                "date": "2026-10-01T00:00:00",
+                "title": {"rendered": "Saturnbird Global 45s Spot"},
+                "excerpt": {"rendered": "<p>Short commercial</p>"},
+                "content": {"rendered": '<iframe src="https://www.youtube.com/embed/YtSpot00045"></iframe>'},
+            },
+            {
+                "date": "2026-10-02T00:00:00",
+                "title": {"rendered": "Saturnbird Making Of 95s"},
+                "excerpt": {"rendered": "<p>Long BTS</p>"},
+                "content": {"rendered": '<iframe src="https://www.youtube.com/embed/YtLong00095"></iframe>'
+                                        '<iframe src="https://www.youtube.com/embed/YtDead00404"></iframe>'},
+            },
+        ])
+        yt_calls = []
+
+        def fake_yt_get(url, timeout=10, proxies=None, params=None):
+            yt_calls.append({"url": url, "proxies": proxies, "params": dict(params or {})})
+            resp = mock.MagicMock(status_code=200)
+            resp.json.return_value = {
+                "items": [
+                    {"id": "YtSpot00045", "contentDetails": {"duration": "PT45S"}, "statistics": {"viewCount": "15800"}},
+                    {"id": "YtLong00095", "contentDetails": {"duration": "PT1M35S"}, "statistics": {"viewCount": "4200"}},
+                    # YtDead00404 模拟已删除/私密视频，不在 items 中
+                ]
+            }
+            return resp
+
+        with mock.patch.object(config, "YOUTUBE_API_KEY", "yt_test_key"), \
+             mock.patch.object(config, "YOUTUBE_DAILY_QUOTA", 10000), \
+             mock.patch.object(config, "proxy_for", side_effect=lambda pf, download=False: "socks5h://127.0.0.1:1081" if pf == "youtube" else ""), \
+             mock.patch.object(searchers, "_stateless_get", return_value=wp_posts), \
+             mock.patch.object(searchers.requests, "get", side_effect=fake_yt_get):
+            stash_items = searchers.search_stash_motion("Saturnbird", limit=8)
+
+        # 3 个不同 YouTube ID 合并为单次 videos.list 请求，消耗且仅消耗 1 单位配额，并携带 youtube 代理
+        self.assertEqual(len(yt_calls), 1)
+        self.assertEqual(yt_calls[0]["proxies"], {"http": "socks5h://127.0.0.1:1081", "https": "socks5h://127.0.0.1:1081"})
+        self.assertEqual(set(yt_calls[0]["params"]["id"].split(",")), {"YtSpot00045", "YtLong00095", "YtDead00404"})
+        quota_data = json.loads((self.run_root / "_yt_quota.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(quota_data.values()), [1])
+
+        by_id = {v["id"]: v for v in stash_items}
+        self.assertEqual(by_id["YtSpot00045"]["duration"], 45)
+        self.assertEqual(by_id["YtSpot00045"]["views"], 15800)
+        self.assertEqual(by_id["YtLong00095"]["duration"], 95)
+        self.assertIsNone(by_id["YtDead00404"]["duration"])
+        # 已删除 ID 写入 1h 负缓存，后续 AOTW 再遇到同 ID 与已缓存 ID 时 0 次 API 调用
+        self.assertEqual(searchers._pro_cache_get("yt_dur", "YtDead00404", ttl=86400, neg_ttl=3600), {})
+
+        aotw_listing = '<a href="/campaigns/saturnbird-1">1</a><a href="/campaigns/saturnbird-dead">2</a>'
+        aotw_d1 = '<html><head><title>Saturnbird • Ads of the World</title></head><body><iframe src="https://www.youtube.com/embed/YtSpot00045"></iframe></body></html>'
+        aotw_d2 = '<html><head><title>Dead • Ads of the World</title></head><body><iframe src="https://www.youtube.com/embed/YtDead00404"></iframe></body></html>'
+
+        def fake_aotw_get(u, params=None, timeout=10, max_bytes=0):
+            if "campaigns" in u and params:
+                return aotw_listing
+            return aotw_d1 if u.endswith("saturnbird-1") else aotw_d2
+
+        with mock.patch.object(config, "YOUTUBE_API_KEY", "yt_test_key"), \
+             mock.patch.object(searchers, "_stateless_get", side_effect=fake_aotw_get), \
+             mock.patch.object(searchers.requests, "get", side_effect=fake_yt_get):
+            aotw_items = searchers.search_adsoftheworld("Saturnbird", limit=6)
+        self.assertEqual(len(yt_calls), 1, "命中跨渠道 yt_dur 正/负缓存时不应重复消耗 YouTube 配额")
+        aotw_by_id = {v["id"]: v for v in aotw_items}
+        self.assertEqual(aotw_by_id["YtSpot00045"]["duration"], 45)
+
+        # 配额耗尽时优雅降级保留条目（不报错、不发请求）
+        with mock.patch.object(config, "YOUTUBE_API_KEY", "yt_test_key"), \
+             mock.patch.object(config, "YOUTUBE_DAILY_QUOTA", 1), \
+             mock.patch.object(searchers.requests, "get", side_effect=AssertionError("should not call API")):
+            un_enriched = searchers._enrich_pro_youtube_durations([
+                searchers._video("YouTube", "NewUnseen01", "https://www.youtube.com/watch?v=NewUnseen01", "Spot")
+            ])
+        self.assertIsNone(un_enriched[0]["duration"])
+
+        # 端到端 max_duration=90 验证：已补齐 45s 的 YouTube 短片保留 9 分（不再被封顶 7 分），95s 超长花絮被准确过滤
+        fake_analysis = {
+            "product": {"brand": "三顿半（Saturnbird）", "name": "冷萃咖啡", "category": "咖啡", "competitors": [],
+                        "search_zh": "咖啡", "search_en": "coffee"},
+            "dimensions": [{"key": "brand", "name": "品牌", "what_to_learn": "x",
+                            "queries_zh": [], "queries_en": ["Saturnbird"]}],
+        }
+        with mock.patch.object(pipeline, "analyze_text", return_value=fake_analysis), \
+             mock.patch.dict(pipeline.SEARCHERS, {"stash_motion": (lambda q, lim=8: [dict(x) for x in stash_items], ("en",))}), \
+             mock.patch.object(pipeline, "rank_dimension", side_effect=lambda a, d, cands, **kw: [
+                 {**c, "score": 9, "rank_fallback": False, "is_ad": True, "vtype": "tvc", "reference": "创意短片", "reason": "ok"}
+                 for c in cands
+             ]):
+            run_res = pipeline.run_search(
+                None, brief="", max_duration=90, platforms=["stash_motion"],
+                query="Saturnbird", query_type="brand", depth="quick", target_count=10, fresh=True,
+            )
+        kept = {v["id"]: v for g in run_res["groups"] for v in g["videos"]}
+        self.assertIn("YtSpot00045", kept)
+        self.assertNotIn("YtLong00095", kept, "补齐 95s 时长后应被 max_duration=90 准确过滤")
+        self.assertEqual(kept["YtSpot00045"]["score"], 9, "已补齐合法秒数的 YouTube 短片不应再被封顶 7 分")
+        self.assertNotIn("时长未知", kept["YtSpot00045"]["reference"])
+        self.assertEqual(kept["YtDead00404"]["score"], 7, "仍无时长的条目继续按既有规则封顶 7 分")
+
 
 if __name__ == "__main__":
     unittest.main()
