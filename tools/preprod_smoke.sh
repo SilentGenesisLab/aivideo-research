@@ -46,11 +46,25 @@ say ""
 
 # ---------- 0. 单元测试（测试依赖装在 ~/preprod/_testdeps，不动线上 venv） ----------
 say "## 0. 单元测试"
-if [ ! -d ~/preprod/_testdeps/httpx2 ]; then
-  # 只保留测试专用包，别让 anyio/idna 等新版本盖住线上 venv 里的同名包
+if [ ! -d ~/preprod/_testdeps/httpx2 ] || ! PYTHONPATH=~/preprod/_testdeps "$PY" -c "import httpx2" 2>/dev/null; then
+  rm -rf ~/preprod/_testdeps
   "$PY" -m pip install -q --target ~/preprod/_testdeps -r requirements-dev.txt >/dev/null 2>&1
-  (cd ~/preprod/_testdeps && ls | grep -v -E "^(httpx2|httpcore2)" | xargs rm -rf)
+  # 线上 venv 里已有的包（anyio、idna、h11…）删掉，避免新版本盖住线上同名包；
+  # 线上没有的依赖（如 httpcore2 需要的 truststore）全部保留。按「能否从线上 venv 导入」判断，不写死白名单
+  "$PY" - ~/preprod/_testdeps <<'PYX'
+import importlib.util, pathlib, shutil, sys
+root = pathlib.Path(sys.argv[1])
+for dist in root.glob("*.dist-info"):
+    tops = (dist / "top_level.txt").read_text().split() if (dist / "top_level.txt").is_file() else [dist.name.split("-")[0]]
+    if all(importlib.util.find_spec(t) is not None for t in tops if t):
+        for t in tops:
+            for p in (root / t, root / f"{t}.py"):
+                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+        shutil.rmtree(dist, ignore_errors=True)
+PYX
 fi
+PYTHONPATH=~/preprod/_testdeps "$PY" -c "import httpx2, starlette.testclient" 2>/dev/null \
+  || fail "测试依赖装不上（httpx2）：检查 pip 源 / 网络"
 PYTHONPATH=~/preprod/_testdeps timeout 900 "$PY" -m unittest discover -s tests -p "test_*.py" > preprod_unittest.log 2>&1
 RAN=$(grep -E "^Ran [0-9]+ tests" preprod_unittest.log | tail -1)
 if grep -qE "^OK( \(|$)" preprod_unittest.log; then pass "unittest：$RAN"
