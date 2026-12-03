@@ -536,6 +536,227 @@ class TestPhase3VideoInsight(unittest.TestCase):
                     chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
                     self.assertEqual(chk.returncode, 0, f"{html_name} JS 语法错误: {chk.stderr}")
 
+    def test_fallback_cover_only_accumulates_billed_primary_cost_and_respects_budget_cap(self):
+        """验证主调用计费失败后降级至 cover_only 时的累计记账、双败保底记账、降级前预算护栏与后处理异常记账。"""
+        from PIL import Image
+
+        thumb_fp = self.runs / "_fake_thumb.webp"
+        Image.new("RGB", (64, 36), (30, 90, 200)).save(thumb_fp, format="WEBP")
+
+        # 1) 主调用(youtube_url)解析失败但已计费 $0.045 -> 降级 cover_only 成功计费 $0.0012：累计入账 $0.0462
+        seq_ok = [
+            {
+                "ok": False, "status": 200, "latency_ms": 1100, "attempts": 1,
+                "prompt_tokens": 52000, "output_tokens": 900, "thoughts_tokens": 128,
+                "cost_usd": 0.045, "data": None, "error": "json_decode_error: truncated; finish=MAX_TOKENS",
+            },
+            {
+                "ok": True, "status": 200, "latency_ms": 340, "attempts": 1,
+                "prompt_tokens": 620, "output_tokens": 210, "thoughts_tokens": 64,
+                "cost_usd": 0.0012, "data": _mock_gemini_raw(), "error": None,
+            },
+        ]
+        with mock.patch.object(insight.images, "remote_thumb", return_value=thumb_fp), \
+             mock.patch.object(insight, "call_gemini_json", side_effect=lambda *a, **k: seq_ok.pop(0)):
+            ins1 = insight.analyze_video_candidate(
+                {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=FbSuccess01",
+                 "title": "降级成功片", "duration": 30, "thumbnail": "https://img.example.com/1.jpg"},
+                run_id="run_fb_1", run_cap=0.12, day_cap=5.0,
+            )
+        self.assertEqual(ins1["evidence_level"], "cover_only")
+        self.assertAlmostEqual(stats.insight_spent_for_run("run_fb_1"), 0.0462, places=6)
+        with stats._conn() as c:
+            ev1 = dict(c.execute("SELECT * FROM video_insight_events WHERE run_id = 'run_fb_1'").fetchone())
+        self.assertEqual(ev1["status"], "api_ok")
+        self.assertEqual(ev1["modality"], "cover_only")
+        self.assertAlmostEqual(ev1["cost_usd"], 0.0462, places=6)
+        self.assertEqual(ev1["prompt_tokens"], 52620)
+        self.assertEqual(ev1["output_tokens"], 1110)
+        self.assertEqual(ev1["thoughts_tokens"], 192)
+        self.assertEqual(ev1["infer_ms"], 1440)
+
+        # 2) 主调用已计费 $0.038 -> 降级 cover_only 网络失败($0.0)：不得被覆盖清零，error 事件仍入账 $0.038
+        seq_fail = [
+            {
+                "ok": False, "status": 200, "latency_ms": 950, "attempts": 1,
+                "prompt_tokens": 44000, "output_tokens": 700, "thoughts_tokens": 120,
+                "cost_usd": 0.038, "data": None, "error": "json_decode_error: bad json",
+            },
+            {
+                "ok": False, "status": 502, "latency_ms": 120, "attempts": 2,
+                "prompt_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
+                "cost_usd": 0.0, "data": None, "error": "HTTP 502: bad gateway",
+            },
+        ]
+        with mock.patch.object(insight.images, "remote_thumb", return_value=thumb_fp), \
+             mock.patch.object(insight, "call_gemini_json", side_effect=lambda *a, **k: seq_fail.pop(0)):
+            ins2 = insight.analyze_video_candidate(
+                {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=FbBothFail2",
+                 "title": "双败保底片", "duration": 30, "thumbnail": "https://img.example.com/2.jpg"},
+                run_id="run_fb_2", run_cap=0.12, day_cap=5.0,
+            )
+        self.assertEqual(ins2["evidence_level"], "metadata_unwatched")
+        self.assertAlmostEqual(stats.insight_spent_for_run("run_fb_2"), 0.038, places=6)
+        with stats._conn() as c:
+            ev2 = dict(c.execute("SELECT * FROM video_insight_events WHERE run_id = 'run_fb_2'").fetchone())
+        self.assertEqual(ev2["status"], "error")
+        self.assertAlmostEqual(ev2["cost_usd"], 0.038, places=6)
+        self.assertEqual(ev2["prompt_tokens"], 44000)
+        self.assertEqual(ev2["infer_ms"], 1070)
+
+        # 3) 主调用已计费 $0.080 且 run_cap=$0.082（剩余不足降级预估 $0.0055）：阻断二次降级调用，并如实记账 $0.080
+        fb_calls = []
+
+        def primary_near_cap(*a, **k):
+            fb_calls.append(1)
+            return {
+                "ok": False, "status": 200, "latency_ms": 1200, "attempts": 1,
+                "prompt_tokens": 95000, "output_tokens": 1500, "thoughts_tokens": 128,
+                "cost_usd": 0.08, "data": None, "error": "json_decode_error: max_tokens",
+            }
+
+        with mock.patch.object(insight.images, "remote_thumb", return_value=thumb_fp), \
+             mock.patch.object(insight, "call_gemini_json", side_effect=primary_near_cap):
+            ins3 = insight.analyze_video_candidate(
+                {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=FbCapBlock3",
+                 "title": "预算临界片", "duration": 20, "thumbnail": "https://img.example.com/3.jpg"},
+                run_id="run_fb_3", run_cap=0.082, day_cap=5.0,
+            )
+        self.assertEqual(len(fb_calls), 1, "剩余预算不足以覆盖降级调用时不应再发第二次付费请求")
+        self.assertEqual(ins3["evidence_level"], "metadata_unwatched")
+        self.assertAlmostEqual(stats.insight_spent_for_run("run_fb_3"), 0.08, places=6)
+
+        # 4) 调用成功并计费 $0.0115 后若归一化后处理抛异常，仍必须落账到 video_insight_events 并释放全部预留
+        orig_norm = insight.normalize_insight
+
+        def flaky_norm(raw, **kw):
+            if raw is not None:
+                raise RuntimeError("unexpected schema drift")
+            return orig_norm(raw, **kw)
+
+        with mock.patch.object(insight, "call_gemini_json", return_value={
+            "ok": True, "status": 200, "latency_ms": 500, "attempts": 1,
+            "prompt_tokens": 8000, "output_tokens": 400, "thoughts_tokens": 80,
+            "cost_usd": 0.0115, "data": _mock_gemini_raw(), "error": None,
+        }), mock.patch.object(insight, "normalize_insight", side_effect=flaky_norm):
+            ins4 = insight.analyze_video_candidate(
+                {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=PostErr0004",
+                 "title": "后处理异常片", "duration": 20},
+                run_id="run_fb_4", run_cap=0.12, day_cap=5.0,
+            )
+        self.assertEqual(ins4["fail_reason"], "postprocess_error:RuntimeError")
+        self.assertAlmostEqual(stats.insight_spent_for_run("run_fb_4"), 0.0115, places=6)
+        with stats._conn() as c:
+            leftover = c.execute("SELECT COUNT(*) FROM video_insight_reservations").fetchone()[0]
+        self.assertEqual(leftover, 0)
+
+    def test_atomic_extra_reservation_settlement_and_usage_contract(self):
+        """验证多张预留票据与落账事件同事务原子核销（消除并发双计误拒）、零金额空预留跳过及确定性计费契约。"""
+        import inspect
+        from PIL import Image
+
+        thumb_fp = self.runs / "_fake_thumb_atomic.webp"
+        Image.new("RGB", (64, 36), (40, 100, 180)).save(thumb_fp, format="WEBP")
+
+        # 1) 复现并验证独立验收阻断项 2a：
+        # run_cap=$0.095，候选 1(30s) 首笔预留 $0.009，主调用耗资 $0.045 -> 扩展预留 $0.0415 -> 降级耗资 $0.0012（总实耗 $0.0462，余 $0.0488）。
+        # 在 log_insight_event 刚提交但 finally 尚未执行的窗口内，两个预留槽位必须已同事务清空，并发申请 $0.015 绝不被双计误拒。
+        seq_atomic = [
+            {
+                "ok": False, "status": 200, "latency_ms": 900, "attempts": 1,
+                "prompt_tokens": 52000, "output_tokens": 900, "thoughts_tokens": 128,
+                "cost_usd": 0.045, "data": None, "error": "json_decode_error: truncated",
+            },
+            {
+                "ok": True, "status": 200, "latency_ms": 300, "attempts": 1,
+                "prompt_tokens": 620, "output_tokens": 210, "thoughts_tokens": 64,
+                "cost_usd": 0.0012, "data": _mock_gemini_raw(), "error": None,
+            },
+        ]
+        orig_log = stats.log_insight_event
+        window_checks = []
+
+        def probe_window_log(ev, **kw):
+            orig_log(ev, **kw)
+            with stats._conn() as c:
+                rem_rows = c.execute(
+                    "SELECT COUNT(*) FROM video_insight_reservations WHERE run_id = 'run_atomic_1'"
+                ).fetchone()[0]
+            ok_c, reason_c, tok_c = stats.reserve_insight_budget("run_atomic_1", 0.015, 0.095, 5.0)
+            if tok_c:
+                stats.release_insight_budget(tok_c)
+            window_checks.append((rem_rows, ok_c, reason_c))
+
+        with mock.patch.object(insight.images, "remote_thumb", return_value=thumb_fp), \
+             mock.patch.object(insight, "call_gemini_json", side_effect=lambda *a, **k: seq_atomic.pop(0)), \
+             mock.patch.object(stats, "log_insight_event", side_effect=probe_window_log):
+            ins_a = insight.analyze_video_candidate(
+                {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=AtomicWin01",
+                 "title": "原子核销验证片", "duration": 30, "thumbnail": "https://img.example.com/a1.jpg"},
+                run_id="run_atomic_1", run_cap=0.095, day_cap=5.0,
+            )
+        self.assertEqual(ins_a["evidence_level"], "cover_only")
+        self.assertEqual(window_checks, [(0, True, "")], "log_insight_event 提交瞬间应已同事务核销全部预留票据，不得双计误拒")
+
+        # 2) 复现并验证独立验收阻断项 2b：
+        # 70s 短片首笔按秒预留 $0.021，主调用 HTTP 403 耗资 $0.0，降级仅需 $0.0055（extra_est <= 0）：不得发起 $0.0 冗余预留写锁。
+        seq_no_extra = [
+            {
+                "ok": False, "status": 403, "latency_ms": 150, "attempts": 1,
+                "prompt_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
+                "cost_usd": 0.0, "data": None, "error": "HTTP 403: forbidden",
+            },
+            {
+                "ok": True, "status": 200, "latency_ms": 280, "attempts": 1,
+                "prompt_tokens": 600, "output_tokens": 200, "thoughts_tokens": 50,
+                "cost_usd": 0.0011, "data": _mock_gemini_raw(), "error": None,
+            },
+        ]
+        orig_reserve = stats.reserve_insight_budget
+        reserve_amounts = []
+
+        def spy_reserve(rid, est_u, *a, **kw):
+            reserve_amounts.append(round(float(est_u), 6))
+            return orig_reserve(rid, est_u, *a, **kw)
+
+        with mock.patch.object(insight.images, "remote_thumb", return_value=thumb_fp), \
+             mock.patch.object(insight, "call_gemini_json", side_effect=lambda *a, **k: seq_no_extra.pop(0)), \
+             mock.patch.object(stats, "reserve_insight_budget", side_effect=spy_reserve):
+            ins_b = insight.analyze_video_candidate(
+                {"platform": "YouTube", "url": "https://www.youtube.com/watch?v=NoZeroLock2",
+                 "title": "零扩展免锁片", "duration": 70, "thumbnail": "https://img.example.com/a2.jpg"},
+                run_id="run_atomic_2", run_cap=0.12, day_cap=5.0,
+            )
+        self.assertEqual(ins_b["evidence_level"], "cover_only")
+        self.assertEqual(reserve_amounts, [0.021], "首笔预留已覆盖降级所需额度时不应再发起 $0.0 预算预留写库")
+        self.assertAlmostEqual(stats.insight_spent_for_run("run_atomic_2"), 0.0011, places=6)
+
+        # 3) 验证阻断项 1 已剥离猜测性汇率/积分参数，仅保留显式 cost_usd 优先 + Token 单价折算兜底 + 默认 off
+        self.assertEqual(list(inspect.signature(insight.normalize_call_usage).parameters), ["resp"])
+        u_direct = insight.normalize_call_usage({"ok": True, "latency_ms": 2100, "cost_usd": 0.0165})
+        self.assertAlmostEqual(u_direct["cost_usd"], 0.0165, places=6)
+        self.assertEqual(u_direct["prompt_tokens"], 0)
+
+        u_tok = insight.normalize_call_usage(
+            {"usageMetadata": {"promptTokenCount": 10000, "candidatesTokenCount": 400, "thoughtsTokenCount": 100}}
+        )
+        self.assertAlmostEqual(u_tok["cost_usd"], round(insight.compute_token_cost(10000, 400, 100), 6), places=6)
+
+        with mock.patch.object(insight, "call_gemini_json", return_value={
+            "ok": False, "latency_ms": 640, "prompt_tokens": 3200, "output_tokens": 500,
+            "thoughts_tokens": 0, "cost_usd": 0.0043, "data": None, "error": "json_decode_error",
+        }):
+            m_err = insight.match_compact_fast(
+                target_brand="B", target_product="P", target_category="C", competitors=[],
+                fuzzy_brief="冷白微距", candidates=[{"id": "1", "url": "https://b23.tv/1", "compact_card": "c"}],
+            )
+        self.assertFalse(m_err["ok"])
+        self.assertAlmostEqual(m_err["cost_usd"], 0.0043, places=6)
+        self.assertEqual(m_err["prompt_tokens"], 3200)
+
+        cfg_src = (ROOT / "refsearch" / "config.py").read_text(encoding="utf-8")
+        self.assertIn('os.environ.get("VIDEO_INSIGHT_MODE") or "off"', cfg_src)
+
 
 if __name__ == "__main__":
     unittest.main()

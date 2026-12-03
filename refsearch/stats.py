@@ -809,16 +809,21 @@ def release_insight_budget(token: str) -> None:
         pass
 
 
-def log_insight_event(ev: dict, *, reservation_token: str = "") -> None:
-    """记录单条视频的多模态分析遥测事件（若附带 reservation_token 则在同一事务内原子核销预留槽位）。"""
+def log_insight_event(
+    ev: dict,
+    *,
+    reservation_token: str = "",
+    extra_tokens: list[str] | tuple[str, ...] = (),
+) -> None:
+    """记录单条视频的多模态分析遥测事件（若附带预留 token 则在同一事务内原子核销全部关联槽位）。"""
     now = time.time()
     day = time.strftime("%Y-%m-%d", time.localtime(now))
     who = str(ev.get("client") or "").strip() or WEB
-    tok = (reservation_token or "").strip()
+    toks = [str(t).strip() for t in (reservation_token, *(extra_tokens or ())) if t and str(t).strip()]
     try:
         _ensure_init()
         with _lock, _conn() as c:
-            if tok:
+            for tok in toks:
                 c.execute("DELETE FROM video_insight_reservations WHERE token = ?", (tok,))
             c.execute(
                 """INSERT INTO video_insight_events (
