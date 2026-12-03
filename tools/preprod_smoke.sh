@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# 预发布冒烟：在生产机 121 上，用「待上线代码 + 生产 .env」起一个临时实例做真实验证，不碰线上目录和端口。
+# 预发布冒烟。两种模式：
+#  A. 服务模式（预发布机 112，推荐）：设 NEW_BASE 指向已切到待测版本的预发布服务，与公网生产地址逐项对比。
+#     由 tools/preprod.sh pre <ssh目标> 自动完成「切版本 → 冒烟」。需要的变量：
+#       NEW_BASE=http://127.0.0.1:18770  NEW_ENV=<预发布服务的 env 文件>  NEW_RUNS=<预发布服务的 RUNS_DIR>
+#       PY=<预发布 venv 的 python>  PROD_BASE=https://videodata.sligenai.cn（默认）  PROD_KEY=（可选，生产 key）
+#       LOG_CMD="journalctl --user -u videodata-pre --since -20min --no-pager"
+#  B. 临时实例模式（生产机 121）：不设 NEW_BASE 时，用「待测代码 + 生产 .env」在临时端口起实例，结束即删。
 #
-# 用法（在 121 上、待测代码的根目录里执行；通常由 tools/preprod.sh 自动上传并调用）：
+# 用法（在待测代码的根目录里执行；通常由 tools/preprod.sh 自动上传并调用）：
 #   bash tools/preprod_smoke.sh            # 全量：单元测试 + 接口对比 + 签名链接 + 播放 + 抖音解析 + 真实检索 + /ads
 #   QUICK=1 bash tools/preprod_smoke.sh    # 跳过真实检索与 /ads（不花模型费用，约 1 分钟）
 #
@@ -14,7 +20,14 @@ PROD_PORT=${PROD_PORT:-8770}
 PORT=${PORT:-8795}
 QUICK=${QUICK:-0}
 HERE=$(pwd)
-PY=$PROD_DIR/.venv/bin/python
+NEW_BASE=${NEW_BASE:-}
+if [ -n "$NEW_BASE" ]; then
+  PROD_BASE=${PROD_BASE:-https://videodata.sligenai.cn}
+  PY=${PY:?服务模式需要 PY=<预发布 venv python>}
+else
+  PROD_BASE=${PROD_BASE:-http://127.0.0.1:$PROD_PORT}
+  PY=${PY:-$PROD_DIR/.venv/bin/python}
+fi
 REV=$(cat .preprod_rev 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)
 TS=$(date +%Y%m%d-%H%M%S)
 mkdir -p ~/preprod/reports
@@ -36,12 +49,18 @@ except Exception:
     print('')" "$1"; }
 
 [ -f "$HERE/server.py" ] || { echo "请在待测代码根目录执行"; exit 2; }
-[ "$HERE" != "$(cd "$PROD_DIR" && pwd)" ] || { echo "不能在线上目录里跑预发布"; exit 2; }
-if ss -ltn 2>/dev/null | grep -q ":$PORT "; then echo "端口 $PORT 已被占用，换 PORT=..."; exit 2; fi
+if [ -z "$NEW_BASE" ]; then
+  [ "$HERE" != "$(cd "$PROD_DIR" && pwd)" ] || { echo "不能在线上目录里跑预发布"; exit 2; }
+  if ss -ltn 2>/dev/null | grep -q ":$PORT "; then echo "端口 $PORT 已被占用，换 PORT=..."; exit 2; fi
+fi
 
 say "# 预发布冒烟 $REV  ($TS)"
 say ""
-say "待测目录 $HERE；线上 $PROD_DIR（$(cd "$PROD_DIR" && git rev-parse --short HEAD)）；临时端口 $PORT"
+if [ -n "$NEW_BASE" ]; then
+  say "服务模式：预发布 $NEW_BASE（代码 $HERE）；对比生产 $PROD_BASE"
+else
+  say "临时实例模式：待测目录 $HERE；线上 $PROD_DIR（$(cd "$PROD_DIR" && git rev-parse --short HEAD)）；临时端口 $PORT"
+fi
 say ""
 
 # ---------- 0. 单元测试（测试依赖装在 ~/preprod/_testdeps，不动线上 venv） ----------
@@ -74,32 +93,50 @@ AD=$("$PY" tests/adlib_test.py 2>&1 | tail -1)
 case "$AD" in *"失败 0"*) pass "adlib_test：$AD";; *) fail "adlib_test：$AD";; esac
 rm -rf runs
 
-# ---------- 起临时实例 ----------
-ln -sfn "$PROD_DIR/.env" .env
-ln -sfn "$PROD_DIR/data" data
-mkdir -p runs/_secrets && chmod 700 runs/_secrets
-# 用线上当前的签名密钥：验证「已发出的链接部署后仍有效」
-if [ -f "$PROD_DIR/runs/_secrets/signing_secret_v2" ]; then
-  cp "$PROD_DIR/runs/_secrets/signing_secret_v2" runs/_secrets/signing_secret_v2
-elif [ -f "$PROD_DIR/runs/.signing_secret" ]; then
-  cp "$PROD_DIR/runs/.signing_secret" runs/.signing_secret
+if [ -n "$NEW_BASE" ]; then
+  # ---------- 服务模式：测已在跑的预发布服务 ----------
+  NEW_ENV=${NEW_ENV:?服务模式需要 NEW_ENV}
+  NEW_RUNS=${NEW_RUNS:?服务模式需要 NEW_RUNS}
+  K=$(grep ^API_KEYS= "$NEW_ENV" | tail -1 | cut -d= -f2- | cut -d, -f1 | cut -d: -f2-)
+  H="X-API-Key: $K"
+  NEW=$NEW_BASE
+  OLD=$PROD_BASE
+  curl -sf "$NEW/api/health" >/dev/null || fail "预发布服务 $NEW 不健康"
+  # 签名样本：在预发布 runs 下放一个小文件，用预发布自己的密钥签（预发布不持有生产密钥）
+  SAMPLE=_adlib/media/preprod/sample.mp4
+  mkdir -p "$NEW_RUNS/$(dirname $SAMPLE)" && head -c 20000 /dev/urandom > "$NEW_RUNS/$SAMPLE"
+  SIGN_ENV=(env RUNS_DIR="$NEW_RUNS" SIGNING_SECRET="$(grep ^SIGNING_SECRET= "$NEW_ENV" | tail -1 | cut -d= -f2-)")
+  cleanup() { rm -f "$NEW_RUNS/$SAMPLE"; }
+  trap cleanup EXIT
+else
+  # ---------- 起临时实例 ----------
+  ln -sfn "$PROD_DIR/.env" .env
+  ln -sfn "$PROD_DIR/data" data
+  mkdir -p runs/_secrets && chmod 700 runs/_secrets
+  # 用线上当前的签名密钥：验证「已发出的链接部署后仍有效」
+  if [ -f "$PROD_DIR/runs/_secrets/signing_secret_v2" ]; then
+    cp "$PROD_DIR/runs/_secrets/signing_secret_v2" runs/_secrets/signing_secret_v2
+  elif [ -f "$PROD_DIR/runs/.signing_secret" ]; then
+    cp "$PROD_DIR/runs/.signing_secret" runs/.signing_secret
+  fi
+  SAMPLE=$(cd "$PROD_DIR/runs" && ls _adlib/media/*/*.mp4 2>/dev/null | head -1)
+  [ -n "$SAMPLE" ] && mkdir -p "runs/$(dirname "$SAMPLE")" && cp "$PROD_DIR/runs/$SAMPLE" "runs/$SAMPLE"
+
+  setsid nohup "$PY" "$HERE/server.py" --host 127.0.0.1 --port "$PORT" > preprod_server.log 2>&1 < /dev/null &
+  SRV=$!
+  cleanup() {
+    kill "$SRV" 2>/dev/null; sleep 1; kill -9 "$SRV" 2>/dev/null
+    rm -rf "$HERE/runs" "$HERE/.env" "$HERE/data"
+  }
+  trap cleanup EXIT
+  for _ in $(seq 1 30); do curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null && break; sleep 1; done
+
+  K=$(grep ^API_KEYS= .env | cut -d= -f2- | cut -d, -f1 | cut -d: -f2-)
+  H="X-API-Key: $K"
+  NEW=http://127.0.0.1:$PORT
+  OLD=$PROD_BASE
+  SIGN_ENV=(env)
 fi
-SAMPLE=$(cd "$PROD_DIR/runs" && ls _adlib/media/*/*.mp4 2>/dev/null | head -1)
-[ -n "$SAMPLE" ] && mkdir -p "runs/$(dirname "$SAMPLE")" && cp "$PROD_DIR/runs/$SAMPLE" "runs/$SAMPLE"
-
-setsid nohup "$PY" "$HERE/server.py" --host 127.0.0.1 --port "$PORT" > preprod_server.log 2>&1 < /dev/null &
-SRV=$!
-cleanup() {
-  kill "$SRV" 2>/dev/null; sleep 1; kill -9 "$SRV" 2>/dev/null
-  rm -rf "$HERE/runs" "$HERE/.env" "$HERE/data"
-}
-trap cleanup EXIT
-for _ in $(seq 1 30); do curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null && break; sleep 1; done
-
-K=$(grep ^API_KEYS= .env | cut -d= -f2- | cut -d, -f1 | cut -d: -f2-)
-H="X-API-Key: $K"
-NEW=http://127.0.0.1:$PORT
-OLD=http://127.0.0.1:$PROD_PORT
 
 # ---------- 1. 接口状态码与线上一致 ----------
 say ""
@@ -108,17 +145,23 @@ for u in /api/health /developer /login /docs / /api/v1/sources /api/v1/ads/sourc
          /api/v1/pages/sites "/api/v1/runs?limit=1" "/api/v1/tasks?limit=1" /api/v1/video-types; do
   for auth in noauth key; do
     if [ $auth = key ]; then a=(-H "$H"); else a=(); fi
-    o=$(curl -s -o /dev/null -w "%{http_code}" "${a[@]}" "$OLD$u")
     n=$(curl -s -o /dev/null -w "%{http_code}" "${a[@]}" "$NEW$u")
+    if [ -n "$NEW_BASE" ] && [ $auth = key ]; then
+      # 预发布的 key 在生产无效：有 PROD_KEY 就用它对比，否则 /api/v1 期望 200，其余与生产未登录一致
+      if [ -n "${PROD_KEY:-}" ]; then o=$(curl -s -o /dev/null -w "%{http_code}" -H "X-API-Key: $PROD_KEY" "$OLD$u")
+      else case "$u" in /api/v1/*) o=200;; *) o=$(curl -s -o /dev/null -w "%{http_code}" "$OLD$u");; esac; fi
+    else
+      o=$(curl -s -o /dev/null -w "%{http_code}" "${a[@]}" "$OLD$u")
+    fi
     if [ "$o" = "$n" ]; then pass "$u ($auth) $n"; else fail "$u ($auth) 线上 $o → 新 $n"; fi
   done
 done
 
 # ---------- 2. 签名链接 ----------
 say ""
-say "## 2. 签名链接（线上密钥签发的链接在新版本仍有效）"
+if [ -n "$NEW_BASE" ]; then say "## 2. 签名链接（预发布自己的密钥：有效 200、篡改 403）"; else say "## 2. 签名链接（线上密钥签发的链接在新版本仍有效）"; fi
 if [ -n "$SAMPLE" ]; then
-  read -r GOOD BAD < <(cd "$HERE" && "$PY" - "$SAMPLE" <<'PY'
+  read -r GOOD BAD < <(cd "$HERE" && "${SIGN_ENV[@]}" "$PY" - "$SAMPLE" <<'PY'
 import sys
 sys.path.insert(0, ".")
 from refsearch import security
@@ -154,15 +197,23 @@ if [ "$QUICK" != 1 ]; then
   # ---------- 5. 真实检索 + /ads ----------
   say ""
   say "## 5. 真实检索与广告情报"
-  S=$(curl -s -H "$H" -H 'Content-Type: application/json' -d '{"query":"蓝牙耳机","depth":"quick"}' "$NEW/api/v1/searches" | jget task_id)
+  ENVF=${NEW_ENV:-.env}
+  if [ -z "$(grep ^DEEPSEEK_API_KEY= "$ENVF" | tail -1 | cut -d= -f2-)" ]; then
+    warn "环境未配置 DEEPSEEK_API_KEY，跳过真实检索（/ads 不依赖模型，照常测）"; S=""
+  else
+    S=$(curl -s -H "$H" -H 'Content-Type: application/json' -d '{"query":"蓝牙耳机","depth":"quick"}' "$NEW/api/v1/searches" | jget task_id)
+  fi
   A=$(curl -s -H "$H" -H 'Content-Type: application/json' \
       -d '{"sources":["tiktok_cc","meta"],"keyword":"earbuds","countries":["US"],"limit":10,"detail_top":1,"archive_top":1}' \
       "$NEW/api/v1/ads/searches" | jget task_id)
   for _ in $(seq 1 60); do
-    s=$(curl -s -H "$H" "$NEW/api/v1/tasks/$S" | jget status); a=$(curl -s -H "$H" "$NEW/api/v1/tasks/$A" | jget status)
+    s=skipped; [ -n "$S" ] && s=$(curl -s -H "$H" "$NEW/api/v1/tasks/$S" | jget status)
+    a=$(curl -s -H "$H" "$NEW/api/v1/tasks/$A" | jget status)
     case "$s$a" in *queued*|*running*) sleep 10;; *) break;; esac
   done
-  if [ "$s" = succeeded ]; then
+  if [ "$s" = skipped ]; then
+    :
+  elif [ "$s" = succeeded ]; then
     R=$(curl -s -H "$H" "$NEW/api/v1/tasks/$S" | jget run_id)
     n=$(curl -s -H "$H" "$NEW/api/v1/runs/$R" | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(len(g['videos']) for g in d['dimensions']))")
     [ "${n:-0}" -ge 10 ] && pass "检索「蓝牙耳机」$n 条" || fail "检索结果只有 ${n:-0} 条"
@@ -181,8 +232,14 @@ fi
 # ---------- 6. 服务日志 ----------
 say ""
 say "## 6. 服务日志"
-tb=$(grep -c "Traceback" preprod_server.log || true)
-[ "$tb" = 0 ] && pass "无 Traceback" || fail "服务日志有 $tb 处 Traceback（见 $HERE/preprod_server.log）"
+if [ -n "$NEW_BASE" ]; then
+  LOG_CMD=${LOG_CMD:-journalctl --user -u videodata-pre --since -20min --no-pager}
+  tb=$($LOG_CMD 2>/dev/null | grep -c "Traceback" || true)
+  [ "$tb" = 0 ] && pass "无 Traceback（$LOG_CMD）" || fail "服务日志有 $tb 处 Traceback（$LOG_CMD）"
+else
+  tb=$(grep -c "Traceback" preprod_server.log || true)
+  [ "$tb" = 0 ] && pass "无 Traceback" || fail "服务日志有 $tb 处 Traceback（见 $HERE/preprod_server.log）"
+fi
 
 say ""
 say "结果：FAIL $FAILS，WARN $WARNS。报告：$REPORT"

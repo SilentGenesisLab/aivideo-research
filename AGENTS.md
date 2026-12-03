@@ -42,22 +42,18 @@ VideoData（videodata.sligenai.cn）：参考视频与海外广告情报的检�
 1. 从**已合并的 `main`** 开分支，一个 PR 只做一件事，尽量不超过约 800 行；不要叠在未合并的 PR 上。
 2. PR 描述按模板填「破坏性改动清单」，每项写「无」或具体内容。
 3. **CI**（GitHub Actions）自动跑：`python -m unittest discover -s tests -p "test_*.py"`、`tests/adlib_test.py`、`tests/selftest.py`。本地跑需先 `pip install -r requirements-dev.txt`（测试依赖 `httpx2`）；测试目录里不要放 `.env` 和 `runs/`。
-4. **预发布冒烟**（必须）：
+4. **预发布冒烟**（必须）。预发布环境是 **112 上的 videodata-pre**（与 Chorify 的 ads-pre 同机，互不影响）：
    ```bash
-   bash tools/preprod.sh <121 的 ssh 目标>            # 全量，约 3~5 分钟，会调用一次检索模型（几分钱）
-   bash tools/preprod.sh <121 的 ssh 目标> QUICK=1    # 跳过真实检索和 /ads
+   bash tools/preprod.sh pre <112 的 ssh 目标>            # 切到当前已提交的 HEAD 并全量冒烟
+   bash tools/preprod.sh pre <112 的 ssh 目标> QUICK=1    # 跳过真实检索
    ```
-   脚本把当前工作区上传到 121 的 `~/preprod/src-<版本>-<时间>/`，用**生产 `.env` + 独立 runs 目录 + 临时端口 8795** 起一个实例，逐项对比/验证后删除临时目录。验证内容：
-   - 单元测试；
-   - 接口状态码与线上逐个一致；
-   - 线上密钥签的链接仍为 200、篡改的为 403；
-   - YouTube / TikTok 播放、内网地址被拦；
-   - 抖音解析；
-   - 一次真实检索（≥10 条）；
-   - 一次 `/ads` 检索与归档；
-   - 服务日志无 Traceback。
+   - videodata-pre：`~/apps/videodata-pre`，systemd 用户服务 `videodata-pre`（127.0.0.1:18770），`bin/switch-version.sh <提交> <stage>` 切版本，每个版本独立 `runs/<stage>`，存储模式与生产一致（local）。
+   - **出口与生产一致**：用户服务 `videodata-pre-egress` 把生产机上的同一套代理（首尔 ×2、香港、尼日利亚住宅、7 个地区住宅）转发到 112 本机 `21080/21081/21083/28899~28906`，配置在 `env/egress.env`；`bin/verify-isolation.py` 在切版本前校验所有代理都指向这些端口且隧道在线。不要改用 112 上 Chorify 共用的 mihomo。
+   - 预发布用自己的 API Key 和签名密钥，不持有生产密钥；模型等密钥放 `env/extra.secrets.env`（600）。
+   - 冒烟内容：单元测试；接口状态码与公网生产逐个一致；签名 200 / 篡改 403；YouTube / TikTok 播放、内网地址被拦；抖音解析；一次真实检索（≥10 条）；一次 `/ads` 检索与归档；服务日志无 Traceback。
 
-   报告存在 121 的 `~/preprod/reports/`，**把最后的「结果：FAIL 0 …」贴进 PR**。没有 121 权限的，在 PR 里请有权限的人代跑。
+   报告存在 112 的 `~/preprod/reports/`，**把最后的「结果：FAIL 0 …」贴进 PR**。
+   备用：`bash tools/preprod.sh <生产机 ssh 目标>` 在生产机上用临时端口起实例（会额外验证「生产密钥签的旧链接仍有效」），只在部署前由负责人使用。
 5. 合并：评审通过、CI 绿、预发布 FAIL 0 后，由负责人合并。
 
 ## 6. 部署（只由负责人执行，需业务方确认）
